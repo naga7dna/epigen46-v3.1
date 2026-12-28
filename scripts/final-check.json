@@ -1,0 +1,28 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "content": "**9/10**\n\nThis is a near-perfect clone of ResearchCollab's Topic Map page. It accurately replicates all key features: the radial mindmap with color-coded nodes and count badges, the left sidebar navigation, the top bar with the \"Limited Time Deal\" countdown, and the right AI Analysis panel showing the paper count and Outline Generator. The layout, typography, and UI components are highly consistent with the original design.\n\n**Visual Defects:** None significant. The implementation is clean, professional, and visually faithful to the source material.",
+        "role": "assistant"
+      }
+    }
+  ],
+  "created": 1793121606,
+  "id": "20261028012003654910ec755640d6",
+  "model": "glm-5v-turbo",
+  "object": "chat.completion",
+  "request_id": "20261028012003654910ec755640d6",
+  "usage": {
+    "completion_tokens": 113,
+    "completion_tokens_details": {
+      "reasoning_tokens": 0
+    },
+    "prompt_tokens": 1735,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    },
+    "total_tokens": 1848
+  }
+}

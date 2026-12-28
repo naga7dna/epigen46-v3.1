@@ -1,0 +1,2002 @@
+     1→"use client";
+     2→
+     3→import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+     4→import {
+     5→  ArrowRight,
+     6→  ArrowDownToLine,
+     7→  BookOpenCheck,
+     8→  Check,
+     9→  Copy,
+    10→  Download,
+    11→  ExternalLink,
+    12→  FileEdit,
+    13→  FileText,
+    14→  Highlighter,
+    15→  Loader2,
+    16→  Maximize2,
+    17→  MessageSquarePlus,
+    18→  Minimize2,
+    19→  NotebookPen,
+    20→  PanelRight,
+    21→  PanelRightOpen,
+    22→  Pencil,
+    23→  Plus,
+    24→  Search,
+    25→  Send,
+    26→  Sparkles,
+    27→  StickyNote,
+    28→  Trash2,
+    29→  Upload,
+    30→  X,
+    31→} from "lucide-react";
+    32→import { useEpigenStore } from "@/lib/store";
+    33→import { apiPost } from "@/lib/client-ai";
+    34→import type { Paper } from "@/lib/types";
+    35→import { pdfToEditableHtml } from "@/lib/pdf-to-doc";
+    36→import { applyAnnotationMarks, replaceQuoteWithHtml, removeAnnotationMarks } from "@/lib/dom-highlight";
+    37→import { SourceBadge } from "./PaperList";
+    38→import { PublicationLogo, pubKeyFromSource } from "./PublicationLogos";
+    39→import { LensIcon } from "./LensThrobber";
+    40→import PdfReader from "./PdfReader";
+    41→import { toast } from "@/hooks/use-toast";
+    42→import { cn } from "@/lib/utils";
+    43→
+    44→/**
+    45→ * AnnotateView (Req 3 v2) — the paper annotation WORKSPACE.
+    46→ * - Open a saved paper and LOAD ITS FULL TEXT (server-side PDF extraction),
+    47→ *   or upload a PDF you own.
+    48→ * - Select any text → floating toolbar: highlight (4 colors), attach a
+    49→ *   note, ask the AI about the selection, or copy it.
+    50→ * - AI assistant chat on the right, grounded in the paper + your highlights.
+    51→ * - Edit mode: make the text editable to copy-paste and rework passages.
+    52→ * - "Send to Write" turns everything into a structured block (with AI
+    53→ *   synthesis) in the Write stage.
+    54→ */
+    55→
+    56→type Annotation = {
+    57→  id: string;
+    58→  quote: string;
+    59→  note: string;
+    60→  aiInsight?: string;
+    61→  color: HighlightColor;
+    62→};
+    63→
+    64→type HighlightColor = "yellow" | "blue" | "green" | "pink";
+    65→
+    66→const HIGHLIGHT_STYLES: Record<HighlightColor, { mark: string; chip: string; label: string }> = {
+    67→  yellow: { mark: "bg-yellow-200/80", chip: "bg-yellow-300", label: "Key claim" },
+    68→  blue: { mark: "bg-blue-200/80", chip: "bg-blue-300", label: "Method" },
+    69→  green: { mark: "bg-green-200/80", chip: "bg-green-300", label: "Result" },
+    70→  pink: { mark: "bg-pink-200/80", chip: "bg-pink-300", label: "Question" },
+    71→};
+    72→
+    73→type UploadDoc = {
+    74→  id: string;
+    75→  name: string;
+    76→  text: string;
+    77→  words: number;
+    78→  /** raw PDF bytes when the upload was a PDF — rendered as the real document */
+    79→  bytes?: Uint8Array;
+    80→};
+    81→
+    82→type ChatMsg = { role: "user" | "assistant"; content: string };
+    83→
+    84→export default function AnnotateView() {
+    85→  const savedPapers = useEpigenStore((s) => s.savedPapers);
+    86→  const annotatorSeed = useEpigenStore((s) => s.annotatorSeed);
+    87→  const closeAnnotator = useEpigenStore((s) => s.closeAnnotator);
+    88→  const setView = useEpigenStore((s) => s.setView);
+    89→  const setWriteSeed = useEpigenStore((s) => s.setWriteSeed);
+    90→  const annotateSession = useEpigenStore((s) => s.annotateSession);
+    91→  const setAnnotateSession = useEpigenStore((s) => s.setAnnotateSession);
+    92→  const updateAnnotateDoc = useEpigenStore((s) => s.updateAnnotateDoc);
+    93→
+    94→  /* which source is open */
+    95→  const [activePaper, setActivePaper] = useState<Paper | null>(null);
+    96→  const [upload, setUpload] = useState<UploadDoc | null>(null);
+    97→  const [uploading, setUploading] = useState(false);
+    98→  const [picking, setPicking] = useState(false);
+    99→
+   100→  /* extracted text — used ONLY for the AI chat context, not for rendering */
+   101→  const [paperText, setPaperText] = useState<string | null>(null);
+   102→
+   103→  /* annotations (persisted per source via store drafts) */
+   104→  const [annotations, setAnnotations] = useState<Annotation[]>([]);
+   105→  const [color, setColor] = useState<HighlightColor>("yellow");
+   106→  const [newNote, setNewNote] = useState("");
+   107→  const [noteFor, setNoteFor] = useState<string | null>(null); /* pending quote for the note box */
+   108→  const [aiBusy, setAiBusy] = useState<string | null>(null);
+   109→  const [sending, setSending] = useState(false);
+   110→
+   111→  /* selection toolbar */
+   112→  const [selection, setSelection] = useState<{ text: string; x: number; y: number } | null>(null);
+   113→
+   114→  /* edit mode */
+   115→  const [editing, setEditing] = useState(false);
+   116→
+   117→  /* view mode for PDF-backed sources: converted editable doc (default) or
+   118→     the rendered original PDF (with fullscreen) */
+   119→  const [readMode, setReadMode] = useState<"doc" | "pdf">("doc");
+   120→  const [pdfFullscreen, setPdfFullscreen] = useState(false);
+   121→
+   122→  /* converted editable document (PDF → docx → HTML, figures kept) */
+   123→  const [docHtml, setDocHtml] = useState<string | null>(null);
+   124→  /* the user's EDITED version of the converted doc (mutated by the
+   125→     contentEditable div; kept separate so React never wipes their edits) */
+   126→  const [docEditedHtml, setDocEditedHtml] = useState<string | null>(null);
+   127→  /* bump to force a conversion retry (EPMC/PDF sources can be flaky) */
+   128→  const [convertAttempt, setConvertAttempt] = useState(0);
+   129→  const [docMeta, setDocMeta] = useState<{ figures: number; tables: number; words: number } | null>(null);
+   130→  const [docBusy, setDocBusy] = useState(false);
+   131→  const [docFailed, setDocFailed] = useState(false);
+   132→  const [docxDownload, setDocxDownload] = useState<string | null>(null); /* base64 .docx */
+   133→  /* which pipeline produced the doc ("server" pdf2docx | "client" pdf.js) */
+   134→  const [docPipeline, setDocPipeline] = useState<"server" | "client" | null>(null);
+   135→  /* live snapshot of the contentEditable html while the user types (marks
+   136→     stripped); committed to docEditedHtml on blur / exit-edit */
+   137→  const docEditSnapshot = useRef<string | null>(null);
+   138→
+   139→  /* workspace layout: side panel collapsed + focus (present) mode */
+   140→  const [panelHidden, setPanelHidden] = useState(false);
+   141→  const [focusMode, setFocusMode] = useState(false);
+   142→
+   143→  /* inline AI panel anchored to a selection (null = hidden) */
+   144→  const [aiPanel, setAiPanel] = useState<{ quote: string; x: number; y: number } | null>(null);
+   145→  const [aiPanelInput, setAiPanelInput] = useState("");
+   146→
+   147→  /* editing an EXISTING annotation (opened by clicking its mark in the doc) */
+   148→  const [editingAnnId, setEditingAnnId] = useState<string | null>(null);
+   149→  const [noteAnchor, setNoteAnchor] = useState<{ x: number; y: number } | null>(null);
+   150→
+   151→  /* annotation list tools: search + color filter + export */
+   152→  const [annSearch, setAnnSearch] = useState("");
+   153→  const [annFilter, setAnnFilter] = useState<HighlightColor | "all">("all");
+   154→
+   155→  /* per-heading AI summaries: heading id → { summary, busy } */
+   156→  const [sectionSummaries, setSectionSummaries] = useState<Record<string, { text: string; busy?: boolean }>>({});
+   157→
+   158→  /* AI develop-selection panel: transform the selection with AI and insert
+   159→     the result back into the editable document */
+   160→  const [aiTransform, setAiTransform] = useState<{
+   161→    quote: string;
+   162→    kind: "expand" | "simplify" | "rewrite" | "critique";
+   163→    busy?: boolean;
+   164→  } | null>(null);
+   165→  /* the finished AI transform awaiting review/insert (shown in the panel) */
+   166→  const [transformResult, setTransformResult] = useState<{
+   167→    kind: "expand" | "simplify" | "rewrite" | "critique";
+   168→    quote: string;
+   169→    text: string;
+   170→  } | null>(null);
+   171→
+   172→  /* filtered annotation list (search + color filter) */
+   173→  const visibleAnnotations = useMemo(
+   174→    () =>
+   175→      annotations.filter((a) => {
+   176→        if (annFilter !== "all" && a.color !== annFilter) return false;
+   177→        if (!annSearch.trim()) return true;
+   178→        const q = annSearch.trim().toLowerCase();
+   179→        return a.quote.toLowerCase().includes(q) || a.note.toLowerCase().includes(q);
+   180→      }),
+   181→    [annotations, annSearch, annFilter]
+   182→  );
+   183→
+   184→  /* export annotations as markdown */
+   185→  function exportAnnotationsMarkdown() {
+   186→    if (!activeTitle) return;
+   187→    const lines = [
+   188→      `# Annotations — ${activeTitle}`,
+   189→      "",
+   190→      ...annotations.map((a) => {
+   191→        const label = HIGHLIGHT_STYLES[a.color].label;
+   192→        return [
+   193→          `## [${label}] “${a.quote.length > 220 ? a.quote.slice(0, 220) + "…" : a.quote}”`,
+   194→          a.note ? `\n**Note:** ${a.note}` : "",
+   195→          a.aiInsight ? `\n**AI context:** ${a.aiInsight}` : "",
+   196→        ]
+   197→          .filter(Boolean)
+   198→          .join("\n");
+   199→      }),
+   200→    ].join("\n\n");
+   201→    const blob = new Blob([lines], { type: "text/markdown" });
+   202→    const url = URL.createObjectURL(blob);
+   203→    const a = document.createElement("a");
+   204→    a.href = url;
+   205→    a.download = `annotations-${activeTitle.replace(/[^\w\s-]/g, "").slice(0, 50).trim().replace(/\s+/g, "-") || "paper"}.md`;
+   206→    a.click();
+   207→    URL.revokeObjectURL(url);
+   208→  }
+   209→
+   210→  /* save edits to an existing annotation */
+   211→  function saveAnnotationEdit() {
+   212→    const quote = noteFor;
+   213→    if (!quote) return;
+   214→    if (editingAnnId) {
+   215→      setAnnotations((list) =>
+   216→        list.map((a) => (a.id === editingAnnId ? { ...a, note: newNote.trim(), color } : a))
+   217→      );
+   218→      /* notes sync on edit too (best-effort) */
+   219→      const ann = annotations.find((a) => a.id === editingAnnId);
+   220→      if (ann && newNote.trim()) void syncAnnotationToNotes({ ...ann, note: newNote.trim(), color });
+   221→    } else if (selection) {
+   222→      const ann: Annotation = { id: `an-${Date.now()}`, quote, note: newNote.trim(), color };
+   223→      setAnnotations((a) => [...a, ann]);
+   224→      void syncAnnotationToNotes(ann);
+   225→    }
+   226→    setNoteFor(null);
+   227→    setNewNote("");
+   228→    setEditingAnnId(null);
+   229→    setNoteAnchor(null);
+   230→    setSelection(null);
+   231→    window.getSelection()?.removeAllRanges();
+   232→  }
+   233→
+   234→  function deleteAnnotationEdit() {
+   235→    if (editingAnnId) {
+   236→      setAnnotations((list) => list.filter((a) => a.id !== editingAnnId));
+   237→    }
+   238→    setNoteFor(null);
+   239→    setNewNote("");
+   240→    setEditingAnnId(null);
+   241→    setNoteAnchor(null);
+   242→    setSelection(null);
+   243→    window.getSelection()?.removeAllRanges();
+   244→  }
+   245→
+   246→  /* jump-to-quote: scroll an annotation's mark into view. React replaces
+   247→     the doc's innerHTML whenever annotations change identity (the marks
+   248→     memo recomputes), so the flash class must be applied AFTER the
+   249→     re-render settles — hence the double-rAF + timeout chain. */
+   250→  const [jumpAnnId, setJumpAnnId] = useState<string | null>(null);
+   251→  useEffect(() => {
+   252→    if (!jumpAnnId) return;
+   253→    const id = jumpAnnId;
+   254→    setJumpAnnId(null);
+   255→    /* wait for the re-render (this effect runs before it) to paint */
+   256→    requestAnimationFrame(() => {
+   257→      requestAnimationFrame(() => {
+   258→        setTimeout(() => {
+   259→          const el = document.querySelector(`mark[data-ann-id="${id}"]`);
+   260→          if (el) {
+   261→            el.scrollIntoView({ behavior: "smooth", block: "center" });
+   262→            el.classList.add("ann-flash");
+   263→            setTimeout(() => el.classList.remove("ann-flash"), 1600);
+   264→          }
+   265→        }, 50);
+   266→      });
+   267→    });
+   268→  }, [jumpAnnId]);
+   269→
+   270→  /* AI chat */
+   271→  const [chat, setChat] = useState<ChatMsg[]>([]);
+   272→  const [chatInput, setChatInput] = useState("");
+   273→  const [chatBusy, setChatBusy] = useState(false);
+   274→  const chatScrollRef = useRef<HTMLDivElement>(null);
+   275→
+   276→  const fileRef = useRef<HTMLInputElement>(null);
+   277→
+   278→  const activeTitle = activePaper?.title ?? upload?.name ?? null;
+   279→  /* text for AI context: edited doc → converted doc → extracted PDF text → abstract → uploaded text */
+   280→  const activeBody = docEditedHtml ?? docHtml
+   281→    ? (docEditedHtml ?? docHtml)!.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim()
+   282→    : paperText ?? activePaper?.abstract ?? upload?.text ?? "";
+   283→
+   284→  /* the PDF render source: uploaded bytes, or the proxied OA pdf */
+   285→  const pdfRenderSrc: { url: string } | { data: Uint8Array } | null = useMemo(() => {
+   286→    if (upload?.bytes) return { data: upload.bytes };
+   287→    if (activePaper?.pdfUrl) return { url: `/api/papers/pdf?url=${encodeURIComponent(activePaper.pdfUrl)}` };
+   288→    return null;
+   289→  }, [upload?.id, upload?.bytes, activePaper?.id, activePaper?.pdfUrl]);
+   290→  const isOpenAccess = activePaper?.openAccess ?? false;
+   291→  const pdfLink = activePaper?.pdfUrl ?? (activePaper?.url && /\.pdf($|\?)/i.test(activePaper.url) ? activePaper.url : null);
+   292→  const sourceKey = activePaper?.id ?? upload?.id ?? null;
+   293→
+   294→  /* ------------------------- store drafts persistence --------------------- */
+   295→
+   296→  useEffect(() => {
+   297→    if (annotatorSeed?.paperId) {
+   298→      /* match by id first, then by title — the details modal passes the
+   299→         search-list id, which differs from the saved-project id */
+   300→      const p =
+   301→        savedPapers.find((x) => x.id === annotatorSeed.paperId) ??
+   302→        savedPapers.find((x) => x.title === annotatorSeed.paperTitle);
+   303→      if (p) {
+   304→        setActivePaper(p);
+   305→        setUpload(null);
+   306→      }
+   307→      closeAnnotator();
+   308→    }
+   309→    // eslint-disable-next-line react-hooks/exhaustive-deps
+   310→  }, [annotatorSeed]);
+   311→
+   312→  useEffect(() => {
+   313→    if (!sourceKey) return;
+   314→    const drafts = useEpigenStore.getState().annotationDrafts;
+   315→    setAnnotations((drafts[sourceKey] ?? []) as Annotation[]);
+   316→    // eslint-disable-next-line react-hooks/exhaustive-deps
+   317→  }, [sourceKey]);
+   318→
+   319→  useEffect(() => {
+   320→    if (!sourceKey) return;
+   321→    useEpigenStore.getState().setAnnotationDraft(sourceKey, annotations);
+   322→  }, [sourceKey, annotations]);
+   323→
+   324→  /* ----------------- workspace session (survives tab switches) -----------------
+   325→   * Component state dies whenever the view unmounts — previously the upload
+   326→   * AND its converted/edited document were lost on every tab switch. The
+   327→   * store session keeps the current upload (text only; pdf bytes are too
+   328→   * big) plus the converted + user-edited document HTML. */
+   329→  const sessionRestored = useRef(false);
+   330→  useEffect(() => {
+   331→    if (sessionRestored.current) return;
+   332→    sessionRestored.current = true;
+   333→    const s = useEpigenStore.getState().annotateSession;
+   334→    if (s?.upload && !annotatorSeed?.paperId) {
+   335→      restoredUploadId.current = s.upload.id;
+   336→      setUpload(s.upload);
+   337→      setActivePaper(null);
+   338→      if (s.docEditedHtml) setDocEditedHtml(s.docEditedHtml);
+   339→      if (s.docHtml) setDocHtml(s.docHtml);
+   340→    }
+   341→    // eslint-disable-next-line react-hooks/exhaustive-deps
+   342→  }, []);
+   343→
+   344→  /* save the session whenever the upload or the document changes */
+   345→  useEffect(() => {
+   346→    if (!sessionRestored.current) return;
+   347→    const next = {
+   348→      upload: upload
+   349→        ? { id: upload.id, name: upload.name, text: upload.text, words: upload.words }
+   350→        : null,
+   351→      docHtml,
+   352→      docEditedHtml,
+   353→    };
+   354→    /* never overwrite a good session with an empty one (mount races) */
+   355→    if (!next.upload && !next.docHtml && !next.docEditedHtml) {
+   356→      return;
+   357→    }
+   358→    setAnnotateSession(next);
+   359→    // eslint-disable-next-line react-hooks/exhaustive-deps
+   360→  }, [upload, docHtml, docEditedHtml]);
+   361→
+   362→  /* --------------------------- text extraction ---------------------------- */
+   363→
+   364→  /* reset text state when the source changes. Mount-run is a no-op (state
+   365→     starts null) and MUST be skipped: the session-restore effect sets
+   366→     upload + docHtml in the same commit, and a mount-time reset here would
+   367→     null the just-restored doc. */
+   368→  const restoredUploadId = useRef<string | null>(null);
+   369→  const sawFirstSource = useRef(false);
+   370→  useEffect(() => {
+   371→    if (!sawFirstSource.current) {
+   372→      sawFirstSource.current = true;
+   373→      return; /* skip the mount run */
+   374→    }
+   375→    const isRestore =
+   376→      restoredUploadId.current !== null && restoredUploadId.current === upload?.id;
+   377→    if (isRestore) return;
+   378→    setPaperText(null);
+   379→    setChat([]);
+   380→    setEditing(false);
+   381→    setDocHtml(null);
+   382→    setDocEditedHtml(null);
+   383→    setDocMeta(null);
+   384→    setDocFailed(false);
+   385→    setDocxDownload(null);
+   386→    setReadMode("doc");
+   387→  }, [activePaper?.id, upload?.id]);
+   388→
+   389→  /* convert the PDF into an editable document. Chain: server pipeline
+   390→     (pdf2docx — keeps tables, gives the Word file) → client converter
+   391→     (pdf.js in the browser — ALWAYS works: text + headings + figures as
+   392→     screenshots; scanned pages become page screenshots). The editable
+   393→     document can never dead-fail anymore. */
+   394→  useEffect(() => {
+   395→    if (!pdfRenderSrc || docHtml || docBusy || docFailed) return;
+   396→    let cancelled = false;
+   397→    setDocBusy(true);
+   398→    (async () => {
+   399→      try {
+   400→        let res: Response;
+   401→        if ("data" in pdfRenderSrc) {
+   402→          /* uploaded PDF bytes → multipart upload (no base64 inflation,
+   403→             no JSON body-size limits) */
+   404→          const form = new FormData();
+   405→          /* copy into a FRESH ArrayBuffer — the source may be a view over a
+   406→             larger/detached buffer, which makes the Blob constructor throw */
+   407→          const bytes = new Uint8Array(pdfRenderSrc.data.byteLength);
+   408→          bytes.set(pdfRenderSrc.data);
+   409→          form.append("file", new Blob([bytes.buffer], { type: "application/pdf" }), "paper.pdf");
+   410→          res = await fetch("/api/annotate/convert", { method: "POST", body: form });
+   411→        } else {
+   412→          res = await fetch("/api/annotate/convert", {
+   413→            method: "POST",
+   414→            headers: { "Content-Type": "application/json" },
+   415→            body: JSON.stringify({ url: activePaper?.pdfUrl }),
+   416→          });
+   417→        }
+   418→        const data = (await res.json()) as {
+   419→          html?: string;
+   420→          figures?: number;
+   421→          tables?: number;
+   422→          words?: number;
+   423→          docxBase64?: string;
+   424→          error?: string;
+   425→        };
+   426→        if (!cancelled && res.ok && data.html) {
+   427→          setDocHtml(data.html);
+   428→          setDocMeta({ figures: data.figures ?? 0, tables: data.tables ?? 0, words: data.words ?? 0 });
+   429→          setDocxDownload(data.docxBase64 ?? null);
+   430→          setDocPipeline("server");
+   431→        } else if (!cancelled) {
+   432→          /* server pipeline unavailable → convert in the browser */
+   433→          throw new Error("server-fallback");
+   434→        }
+   435→      } catch {
+   436→        try {
+   437→          const out = await pdfToEditableHtml(pdfRenderSrc);
+   438→          if (!cancelled) {
+   439→            if (out.html && out.words > 20) {
+   440→              setDocHtml(out.html);
+   441→              setDocMeta({ figures: out.figures, tables: 0, words: out.words });
+   442→              setDocPipeline("client");
+   443→            } else {
+   444→              setDocFailed(true);
+   445→            }
+   446→          }
+   447→        } catch {
+   448→          if (!cancelled) setDocFailed(true);
+   449→        }
+   450→      } finally {
+   451→        /* ALWAYS clear busy — a cancelled run must never leave the flag
+   452→           stuck (it would block every later conversion attempt) */
+   453→        setDocBusy(false);
+   454→      }
+   455→    })();
+   456→    return () => {
+   457→      cancelled = true;
+   458→    };
+   459→    // eslint-disable-next-line react-hooks/exhaustive-deps
+   460→  }, [pdfRenderSrc, convertAttempt, docFailed]);
+   461→
+   462→  /* ------------------------------ uploads -------------------------------- */
+   463→
+   464→  async function extractPdfText(buf: ArrayBuffer): Promise<string> {
+   465→    const pdfjs = await import("pdfjs-dist");
+   466→    pdfjs.GlobalWorkerOptions.workerSrc = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).toString();
+   467→    const pdf = await pdfjs.getDocument({ data: buf }).promise;
+   468→    let text = "";
+   469→    const max = Math.min(pdf.numPages, 40);
+   470→    for (let i = 1; i <= max; i++) {
+   471→      const page = await pdf.getPage(i);
+   472→      const tc = await page.getTextContent();
+   473→      text += tc.items.map((it) => ("str" in it ? it.str : "")).join(" ") + "\n\n";
+   474→    }
+   475→    return text;
+   476→  }
+   477→
+   478→  async function handleFile(f: File) {
+   479→    setUploading(true);
+   480→    try {
+   481→      if (f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf")) {
+   482→        /* pdf.js getDocument() DETACHES (transfers away) the buffer it
+   483→           receives — so give extraction its own copy and keep the pristine
+   484→           bytes for the conversion pipeline AND the PDF reader */
+   485→        const bytes = new Uint8Array(await f.arrayBuffer());
+   486→        let text = "";
+   487→        try {
+   488→          text = await extractPdfText(bytes.slice().buffer);
+   489→        } catch {
+   490→          text = "";
+   491→        }
+   492→        if (!text.trim() && bytes.byteLength < 500) throw new Error("empty");
+   493→        setUpload({
+   494→          id: `up-${Date.now()}`,
+   495→          name: f.name.replace(/\.pdf$/i, ""),
+   496→          text: text.replace(/\s+/g, " ").trim(),
+   497→          words: text.split(/\s+/).filter(Boolean).length,
+   498→          bytes,
+   499→        });
+   500→        setActivePaper(null);
+   501→        toast({
+   502→          title: "PDF loaded",
+   503→          description: `${f.name} — converting to an editable document, ready to annotate.`,
+   504→        });
+   505→      } else if (/\.(txt|md)$/i.test(f.name)) {
+   506→        const text = await f.text();
+   507→        setUpload({
+   508→          id: `up-${Date.now()}`,
+   509→          name: f.name.replace(/\.(txt|md)$/i, ""),
+   510→          text: text.replace(/\s+/g, " ").trim(),
+   511→          words: text.split(/\s+/).filter(Boolean).length,
+   512→        });
+   513→        setActivePaper(null);
+   514→        toast({ title: "Document loaded", description: f.name });
+   515→      } else {
+   516→        toast({ title: "Unsupported file", description: "Upload a PDF or text file." });
+   517→      }
+   518→    } catch {
+   519→      toast({
+   520→        title: "Could not read the file",
+   521→        description: "The file appears empty or damaged — try another PDF.",
+   522→        variant: "destructive",
+   523→      });
+   524→    } finally {
+   525→      setUploading(false);
+   526→    }
+   527→  }
+   528→
+   529→  /* --------------------------- selection toolbar --------------------------- */
+   530→
+   531→  /* selections can start in the PDF text layer OR the abstract text pane */
+   532→  const readingRef = useRef<HTMLDivElement>(null);
+   533→  const pdfLayerRef = useRef<HTMLDivElement>(null);
+   534→
+   535→  const captureSelection = useCallback(() => {
+   536→    const sel = window.getSelection();
+   537→    if (!sel || sel.isCollapsed || !sel.toString().trim()) {
+   538→      setSelection(null);
+   539→      return;
+   540→    }
+   541→    const anchor = sel.anchorNode;
+   542→    const inReading = anchor && readingRef.current?.contains(anchor);
+   543→    const inPdf = anchor && pdfLayerRef.current?.contains(anchor);
+   544→    if (!inReading && !inPdf) {
+   545→      return;
+   546→    }
+   547→    const range = sel.getRangeAt(0);
+   548→    const rect = range.getBoundingClientRect();
+   549→    setSelection({
+   550→      text: sel.toString().replace(/\s+/g, " ").trim().slice(0, 600),
+   551→      /* toolbar is position:fixed — use viewport coordinates directly */
+   552→      x: rect.left + rect.width / 2,
+   553→      y: rect.top - 8,
+   554→    });
+   555→  }, []);
+   556→
+   557→  /* mouseup listener for selection capture (stable ref, no stale closure) */
+   558→  const captureRef = useRef(captureSelection);
+   559→  captureRef.current = captureSelection;
+   560→  useEffect(() => {
+   561→    function onMouseUp() {
+   562→      setTimeout(() => captureRef.current(), 10);
+   563→    }
+   564→    document.addEventListener("mouseup", onMouseUp);
+   565→    return () => document.removeEventListener("mouseup", onMouseUp);
+   566→  }, []);
+   567→
+   568→  function addHighlight(c: HighlightColor, note?: string) {
+   569→    if (!selection) return;
+   570→    const ann: Annotation = {
+   571→      id: `an-${Date.now()}`,
+   572→      quote: selection.text,
+   573→      note: note ?? "",
+   574→      color: c,
+   575→    };
+   576→    setAnnotations((a) => [...a, ann]);
+   577→    setSelection(null);
+   578→    window.getSelection()?.removeAllRanges();
+   579→    void syncAnnotationToNotes(ann);
+   580→  }
+   581→
+   582→  /* annotations with notes also land in the Notes system (best-effort) */
+   583→  async function syncAnnotationToNotes(ann: Annotation) {
+   584→    if (!activeTitle) return;
+   585→    try {
+   586→      await fetch("/api/notes", {
+   587→        method: "POST",
+   588→        headers: { "Content-Type": "application/json" },
+   589→        body: JSON.stringify({
+   590→          title: `${HIGHLIGHT_STYLES[ann.color].label} — ${activeTitle.slice(0, 70)}`,
+   591→          kind: "highlight",
+   592→          content: [
+   593→            `Quote: “${ann.quote}”`,
+   594→            ann.note ? `Note: ${ann.note}` : "",
+   595→            `Source: ${activeTitle}`,
+   596→          ]
+   597→            .filter(Boolean)
+   598→            .join("\n\n"),
+   599→        }),
+   600→      });
+   601→    } catch {
+   602→      /* notes sync is best-effort — annotation stays local regardless */
+   603→    }
+   604→  }
+   605→
+   606→  /* escape a quote for use in a CSS attribute selector */
+   607→  function cssEscape(s: string) {
+   608→    return s.replace(/["\\]/g, "\\$&");
+   609→  }
+   610→
+   611→  /* ------------------------------- AI chat -------------------------------- */
+   612→
+   613→  async function askAI(question: string, selectionText?: string) {
+   614→    if (!activeTitle || chatBusy) return;
+   615→    setChat((c) => [...c, { role: "user", content: question }]);
+   616→    setChatBusy(true);
+   617→    try {
+   618→      const data = await apiPost<{ answer?: string; error?: string }>("/api/annotate/ask", {
+   619→        title: activeTitle,
+   620→        paperText: activeBody.slice(0, 12000),
+   621→        selection: selectionText,
+   622→        question,
+   623→        history: chat.slice(-4),
+   624→        highlights: annotations.map((a) => a.quote),
+   625→      });
+   626→      if (data.answer) {
+   627→        setChat((c) => [...c, { role: "assistant", content: data.answer! }]);
+   628→      } else {
+   629→        setChat((c) => [...c, { role: "assistant", content: "Sorry — the AI is unavailable right now. Try again in a moment." }]);
+   630→      }
+   631→    } catch {
+   632→      setChat((c) => [...c, { role: "assistant", content: "Network error — please try again." }]);
+   633→    } finally {
+   634→      setChatBusy(false);
+   635→    }
+   636→  }
+   637→
+   638→  function sendChat() {
+   639→    const q = chatInput.trim();
+   640→    if (!q) return;
+   641→    setChatInput("");
+   642→    void askAI(q);
+   643→  }
+   644→
+   645→  /* ------------------- AI develop-selection (transform) ------------------- */
+   646→
+   647→  /* run an AI transform (expand / simplify / rewrite / critique) on a quote.
+   648→     The result is shown in the inline panel; "Insert into document" swaps
+   649→     the original passage for the developed text via a real DOM range. */
+   650→  async function runTransform(kind: "expand" | "simplify" | "rewrite" | "critique", quote: string) {
+   651→    setAiTransform({ quote, kind, busy: true });
+   652→    const prompts: Record<typeof kind, string> = {
+   653→      expand: "Expand and elaborate this passage from the paper: add precision and connect it to the surrounding ideas. Keep the author's meaning and academic tone. Return ONLY the developed passage as flowing prose (2-4 sentences), no preamble.",
+   654→      simplify: "Rewrite this passage in plain, simple English a first-year student could follow. Return ONLY the simplified passage (2-3 sentences), no preamble.",
+   655→      rewrite: "Rewrite this passage in clearer, more direct academic prose without changing its meaning. Return ONLY the rewritten passage, no preamble.",
+   656→      critique: "In 2-3 sentences, critically assess this passage: assumptions, limitations, what a reviewer would probe. Be specific.",
+   657→    };
+   658→    try {
+   659→      const data = await apiPost<{ answer?: string; error?: string }>("/api/annotate/ask", {
+   660→        title: activeTitle,
+   661→        paperText: activeBody.slice(0, 12000),
+   662→        selection: quote,
+   663→        question: prompts[kind],
+   664→      });
+   665→      if (data.answer) {
+   666→        setAiTransform({ quote, kind, busy: false });
+   667→        setTransformResult({ kind, quote, text: data.answer.trim() });
+   668→      } else {
+   669→        toast({ title: "AI is unavailable right now", variant: "destructive" });
+   670→        setAiTransform(null);
+   671→      }
+   672→    } catch {
+   673→      toast({ title: "Network error", variant: "destructive" });
+   674→      setAiTransform(null);
+   675→    }
+   676→  }
+   677→
+   678→  /* insert the AI-developed text into the document, replacing the quote */
+   679→  function insertTransformResult() {
+   680→    if (!transformResult || !readingRef.current) return;
+   681→    const root = readingRef.current;
+   682→    const ok = replaceQuoteWithHtml(
+   683→      root,
+   684→      transformResult.quote,
+   685→      `<span class="ai-inserted" title="Developed with AI">${escapeHtml(transformResult.text)}</span>`
+   686→    );
+   687→    if (ok) {
+   688→      /* persist the new html (marks stripped → re-applied by the sync effect) */
+   689→      const clone = root.cloneNode(true) as HTMLElement;
+   690→      removeAnnotationMarks(clone);
+   691→      setDocEditedHtml(clone.innerHTML);
+   692→      setTransformResult(null);
+   693→      setAiPanel(null);
+   694→      toast({ title: "Inserted into the document", description: "The passage was replaced with the AI-developed text." });
+   695→    } else {
+   696→      toast({ title: "Could not locate the passage", variant: "destructive" });
+   697→    }
+   698→  }
+   699→
+   700→  /* ------------------------- per-section summaries ------------------------- */
+   701→
+   702→  /* summarize the text under one heading (h2/h3) with AI */
+   703→  async function summarizeSection(headingText: string, sectionText: string) {
+   704→    const key = headingText.slice(0, 80);
+   705→    setSectionSummaries((s) => ({ ...s, [key]: { text: "", busy: true } }));
+   706→    try {
+   707→      const data = await apiPost<{ answer?: string; error?: string }>("/api/annotate/ask", {
+   708→        title: activeTitle,
+   709→        paperText: sectionText.slice(0, 9000),
+   710→        question:
+   711→          "Summarize this section of the paper in 2-3 plain-English sentences: what it establishes, how, and why it matters. No preamble.",
+   712→      });
+   713→      if (data.answer) {
+   714→        setSectionSummaries((s) => ({ ...s, [key]: { text: data.answer!.trim() } }));
+   715→      } else {
+   716→        setSectionSummaries((s) => ({ ...s, [key]: { text: "AI unavailable — try again." } }));
+   717→      }
+   718→    } catch {
+   719→      setSectionSummaries((s) => ({ ...s, [key]: { text: "Network error — try again." } }));
+   720→    }
+   721→  }
+   722→
+   723→  /* enrich a single annotation with AI context */
+   724→  async function enrichAnnotation(a: Annotation) {
+   725→    if (aiBusy) return;
+   726→    setAiBusy(a.id);
+   727→    try {
+   728→      const data = await apiPost<{ insight?: string; error?: string }>("/api/annotate", {
+   729→        title: activeTitle,
+   730→        context: activeBody.slice(0, 1200),
+   731→        quote: a.quote,
+   732→        note: a.note,
+   733→      });
+   734→      if (data.insight) {
+   735→        setAnnotations((list) =>
+   736→          list.map((x) => (x.id === a.id ? { ...x, aiInsight: data.insight } : x))
+   737→        );
+   738→      } else {
+   739→        toast({ title: "AI could not enrich this note", variant: "destructive" });
+   740→      }
+   741→    } catch {
+   742→      toast({ title: "Network error", variant: "destructive" });
+   743→    } finally {
+   744→      setAiBusy(null);
+   745→    }
+   746→  }
+   747→
+   748→  /* ---------------------------- send to Write ---------------------------- */
+   749→
+   750→  async function ensureDoc(title: string): Promise<string | null> {
+   751→    let docId = useEpigenStore.getState().currentDocId;
+   752→    if (docId) return docId;
+   753→    try {
+   754→      const res = await fetch("/api/documents", {
+   755→        method: "POST",
+   756→        headers: { "Content-Type": "application/json" },
+   757→        body: JSON.stringify({ title: `Notes — ${title.slice(0, 60)}`, content: "", kind: "doc" }),
+   758→      });
+   759→      const d = await res.json();
+   760→      if (res.ok && d.document?.id) {
+   761→        useEpigenStore.getState().upsertDocument(d.document);
+   762→        return d.document.id;
+   763→      }
+   764→    } catch {
+   765→      /* ignore */
+   766→    }
+   767→    return null;
+   768→  }
+   769→
+   770→  async function sendToWrite() {
+   771→    if (annotations.length === 0) {
+   772→      toast({ title: "Add at least one annotation first" });
+   773→      return;
+   774→    }
+   775→    if (!activeTitle) return;
+   776→    setSending(true);
+   777→    try {
+   778→      const data = await apiPost<{ block?: string; error?: string }>("/api/annotate/synthesize", {
+   779→        title: activeTitle,
+   780→        annotations: annotations.map((a) => ({ quote: a.quote, note: a.note, aiInsight: a.aiInsight })),
+   781→      });
+   782→      const notesHtml = annotations
+   783→        .map(
+   784→          (a) =>
+   785→            `<li><em>“${escapeHtml(a.quote)}”</em> — ${escapeHtml(a.note)}${
+   786→              a.aiInsight ? ` <span class="text-blue-600">[AI: ${escapeHtml(a.aiInsight)}]</span>` : ""
+   787→            }</li>`
+   788→        )
+   789→        .join("");
+   790→      const block = data.block ?? `<h3>Notes on “${escapeHtml(activeTitle)}”</h3><ul>${notesHtml}</ul>`;
+   791→      const docId = await ensureDoc(activeTitle);
+   792→      if (docId) useEpigenStore.getState().setCurrentDocId(docId);
+   793→      setWriteSeed(block);
+   794→      setView("write");
+   795→      toast({
+   796→        title: "Annotations sent to Write",
+   797→        description: `${annotations.length} note${annotations.length === 1 ? "" : "s"} inserted as a structured block.`,
+   798→      });
+   799→    } catch {
+   800→      const notesHtml = annotations
+   801→        .map((a) => `<li><em>“${escapeHtml(a.quote)}”</em> — ${escapeHtml(a.note)}</li>`)
+   802→        .join("");
+   803→      const docId = await ensureDoc(activeTitle);
+   804→      if (docId) useEpigenStore.getState().setCurrentDocId(docId);
+   805→      setWriteSeed(`<h3>Notes on “${escapeHtml(activeTitle)}”</h3><ul>${notesHtml}</ul>`);
+   806→      setView("write");
+   807→      toast({ title: "Annotations sent to Write (without AI draft)" });
+   808→    } finally {
+   809→      setSending(false);
+   810→    }
+   811→  }
+   812→
+   813→  function escapeHtml(s: string) {
+   814→    return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+   815→  }
+   816→
+   817→  /* ---------------------- highlighted reading render ---------------------- */
+   818→
+   819→  /* split the body around existing annotation quotes and wrap them in
+   820→     highlight marks. Recomputed whenever annotations change. */
+   821→  const renderedSegments = useMemo(() => {
+   822→    if (!activeBody) return [] as { text: string; ann?: Annotation }[];
+   823→    type Seg = { text: string; ann?: Annotation };
+   824→    let segments: Seg[] = [{ text: activeBody }];
+   825→    for (const ann of annotations) {
+   826→      const next: Seg[] = [];
+   827→      for (const seg of segments) {
+   828→        if (seg.ann) {
+   829→          next.push(seg);
+   830→          continue;
+   831→        }
+   832→        const idx = seg.text.indexOf(ann.quote);
+   833→        if (idx === -1) {
+   834→          next.push(seg);
+   835→          continue;
+   836→        }
+   837→        if (idx > 0) next.push({ text: seg.text.slice(0, idx) });
+   838→        next.push({ text: ann.quote, ann });
+   839→        if (idx + ann.quote.length < seg.text.length) {
+   840→          next.push({ text: seg.text.slice(idx + ann.quote.length) });
+   841→        }
+   842→      }
+   843→      segments = next;
+   844→    }
+   845→    return segments;
+   846→  }, [activeBody, annotations]);
+   847→
+   848→  useEffect(() => {
+   849→    chatScrollRef.current?.scrollTo({ top: chatScrollRef.current.scrollHeight, behavior: "smooth" });
+   850→  }, [chat, chatBusy]);
+   851→
+   852→  /* ------------------ highlights INSIDE the editable doc ------------------ */
+   853→
+   854→  /* DOM-level highlight sync (src/lib/dom-highlight.ts): whenever the doc
+   855→     html changes (fresh conversion, edits) or the annotation list changes,
+   856→     sync the LIVE DOM — remove marks of deleted annotations and wrap the
+   857→     quotes of new ones with real Ranges. Cross-paragraph selections get
+   858→     one <mark> per paragraph (all sharing data-ann-id), like a desktop
+   859→     PDF annotator. This replaced string-wrapping, which broke on
+   860→     multi-paragraph quotes, inline tags and entity-encoded characters. */
+   861→  useEffect(() => {
+   862→    const root = readingRef.current;
+   863→    if (!root || editing) return; /* edit mode shows the raw edited html */
+   864→    if (!(docHtml || docEditedHtml)) return;
+   865→    applyAnnotationMarks(root, annotations, (color) => `doc-mark ${HIGHLIGHT_STYLES[(color as HighlightColor) ?? "yellow"].mark}`);
+   866→  }, [docHtml, docEditedHtml, editing, annotations]);
+   867→
+   868→  /* after a cold reload, annotations and the restored doc can land in
+   869→     different commits (restore → sourceKey → drafts load), and the sync
+   870→     above may run before both are in place. A short delayed re-sync makes
+   871→     restored highlights deterministic. */
+   872→  const [marksTick, setMarksTick] = useState(0);
+   873→  useEffect(() => {
+   874→    if (!docHtml && !docEditedHtml) return;
+   875→    const t = setTimeout(() => setMarksTick((n) => n + 1), 350);
+   876→    return () => clearTimeout(t);
+   877→  }, [docHtml, docEditedHtml, sourceKey]);
+   878→  useEffect(() => {
+   879→    const root = readingRef.current;
+   880→    if (!root || editing || marksTick === 0) return;
+   881→    if (!(docHtml || docEditedHtml)) return;
+   882→    applyAnnotationMarks(root, annotations, (color) => `doc-mark ${HIGHLIGHT_STYLES[(color as HighlightColor) ?? "yellow"].mark}`);
+   883→    /* also (re)inject the per-section summarize pills — same cold-reload
+   884→       race as the marks above */
+   885→    root.querySelectorAll("h2, h3").forEach((h) => {
+   886→      if (h.querySelector("button.doc-summarize-btn")) return;
+   887→      const btn = document.createElement("button");
+   888→      btn.className = "doc-summarize-btn";
+   889→      btn.textContent = "Summarize";
+   890→      btn.title = "Summarize this section with AI";
+   891→      h.appendChild(btn);
+   892→    });
+   893→    // eslint-disable-next-line react-hooks/exhaustive-deps
+   894→  }, [marksTick]);
+   895→
+   896→  /* per-section AI summaries: a small "Summarize" pill is injected after
+   897→     every h2/h3 heading in the rendered doc. Clicking it sends the heading's
+   898→     section text (up to the next heading) to the AI and shows the summary
+   899→     inline under the heading. Delegated click handler — no per-button React
+   900→     wiring needed. */
+   901→  useEffect(() => {
+   902→    const root = readingRef.current;
+   903→    if (!root || !docHtml || editing) return;
+   904→    root.querySelectorAll("h2, h3").forEach((h) => {
+   905→      if (h.querySelector("button.doc-summarize-btn")) return;
+   906→      const btn = document.createElement("button");
+   907→      btn.className = "doc-summarize-btn";
+   908→      btn.textContent = "Summarize";
+   909→      btn.title = "Summarize this section with AI";
+   910→      h.appendChild(btn);
+   911→    });
+   912→  }, [docHtml, docEditedHtml, editing, readMode]);
+   913→
+   914→  /* delegated handler for the summarize pills + summary display */
+   915→  useEffect(() => {
+   916→    const root = readingRef.current;
+   917→    if (!root) return;
+   918→    function onDocClick(e: Event) {
+   919→      const btn = (e.target as HTMLElement).closest("button.doc-summarize-btn");
+   920→      if (!btn) return;
+   921→      const h = btn.parentElement;
+   922→      if (!h) return;
+   923→      /* collect this section's text: everything after this heading until
+   924→         the next heading of the same or higher level */
+   925→      const sectionText: string[] = [];
+   926→      let el = h.nextElementSibling;
+   927→      while (el && !/^H[1-3]$/.test(el.tagName)) {
+   928→        sectionText.push(el.textContent ?? "");
+   929→        el = el.nextElementSibling;
+   930→      }
+   931→      void summarizeSection(h.textContent?.replace("Summarize", "").trim() ?? "Section", sectionText.join("\n\n"));
+   932→    }
+   933→    root.addEventListener("click", onDocClick);
+   934→    return () => root.removeEventListener("click", onDocClick);
+   935→    // eslint-disable-next-line react-hooks/exhaustive-deps
+   936→  }, [activeTitle, activeBody]);
+   937→
+   938→  /* reflect summary state in the doc: pill busy spinner + result bubble
+   939→     right under the heading (plain DOM — the doc is dangerouslySetInnerHTML) */
+   940→  useEffect(() => {
+   941→    const root = readingRef.current;
+   942→    if (!root) return;
+   943→    root.querySelectorAll("h2, h3").forEach((h) => {
+   944→      const key = (h.textContent ?? "").replace("Summarize", "").trim().slice(0, 80);
+   945→      const state = sectionSummaries[key];
+   946→      const btn = h.querySelector("button.doc-summarize-btn") as HTMLButtonElement | null;
+   947→      if (btn) {
+   948→        btn.textContent = state?.busy ? "Summarizing…" : "Summarize";
+   949→        btn.disabled = !!state?.busy;
+   950→        btn.classList.toggle("busy", !!state?.busy);
+   951→      }
+   952→      /* existing bubble → update or remove */
+   953→      let bubble = h.nextElementSibling as HTMLElement | null;
+   954→      if (bubble && !bubble.classList.contains("doc-summary-bubble")) bubble = null;
+   955→      if (state?.text) {
+   956→        if (!bubble) {
+   957→          bubble = document.createElement("div");
+   958→          bubble.className = "doc-summary-bubble";
+   959→          h.after(bubble);
+   960→        }
+   961→        bubble.innerHTML =
+   962→          '<span class="doc-summary-badge">AI summary</span>' + escapeHtml(state.text);
+   963→      } else if (bubble) {
+   964→        bubble.remove();
+   965→      }
+   966→    });
+   967→  }, [sectionSummaries, docHtml, docEditedHtml, editing]);
+   968→
+   969→  /* click on a mark in the doc → open its note editor */
+   970→  useEffect(() => {
+   971→    const root = readingRef.current;
+   972→    if (!root) return;
+   973→    function onClickDoc(e: Event) {
+   974→      const mark = (e.target as HTMLElement).closest("mark[data-ann-id]");
+   975→      if (!mark) return;
+   976→      const id = mark.getAttribute("data-ann-id");
+   977→      const ann = annotations.find((a) => a.id === id);
+   978→      if (ann) {
+   979→        setNoteFor(ann.quote);
+   980→        setNewNote(ann.note);
+   981→        setColor(ann.color);
+   982→        /* remember which annotation we're editing */
+   983→        setEditingAnnId(ann.id);
+   984→        const r = mark.getBoundingClientRect();
+   985→        setAiPanel(null);
+   986→        window.setTimeout(() => {
+   987→          setSelection(null);
+   988→          setNoteAnchor({ x: r.left + r.width / 2, y: r.top });
+   989→        }, 0);
+   990→      }
+   991→    }
+   992→    root.addEventListener("click", onClickDoc);
+   993→    return () => root.removeEventListener("click", onClickDoc);
+   994→  }, [annotations, docHtml, docEditedHtml]);
+   995→
+   996→  /* -------------------------------- render ------------------------------- */
+   997→
+   998→  return (
+   999→    <div
+  1000→      className="flex-1 overflow-y-auto epi-scroll relative"
+  1001→      onMouseDown={(e) => {
+  1002→        /* clicking elsewhere closes the selection toolbar */
+  1003→        if (selection && !(e.target as HTMLElement).closest("[data-sel-toolbar]")) setSelection(null);
+  1004→      }}
+  1005→    >
+  1006→      <div className="max-w-[1800px] mx-auto p-4 sm:p-7">
+  1007→        {/* Header */}
+  1008→        <div className="flex items-start justify-between gap-4 mb-5">
+  1009→          <div>
+  1010→            <h1 className="font-serif-epi text-3xl font-semibold text-gray-800 flex items-center gap-2.5">
+  1011→              <NotebookPen className="w-7 h-7 text-[#2563EB]" /> Annotate Papers
+  1012→            </h1>
+  1013→            <p className="text-sm text-gray-500 mt-1 leading-relaxed max-w-2xl">
+  1014→              Open the full paper, highlight what matters, attach notes and ask the
+  1015→              AI assistant anything — it reads along with you. Everything flows
+  1016→              into your Write document.
+  1017→            </p>
+  1018→          </div>
+  1019→          <span className="hidden sm:flex items-center gap-1.5 bg-blue-50 text-blue-700 text-xs font-semibold px-3 py-1.5 rounded-full whitespace-nowrap">
+  1020→            <Highlighter className="w-3.5 h-3.5" /> Reading workspace
+  1021→          </span>
+  1022→        </div>
+  1023→
+  1024→        {/* Source bar */}
+  1025→        <div className="bg-white border border-gray-200 rounded-xl shadow-sm p-3 mb-5 flex flex-wrap items-center gap-2">
+  1026→          <button
+  1027→            onClick={() => fileRef.current?.click()}
+  1028→            disabled={uploading}
+  1029→            className="flex items-center gap-1.5 bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold px-3.5 py-2 rounded-lg transition-colors disabled:opacity-60"
+  1030→          >
+  1031→            {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+  1032→            Upload PDF
+  1033→          </button>
+  1034→          <input
+  1035→            ref={fileRef}
+  1036→            type="file"
+  1037→            accept=".pdf,.txt,.md,application/pdf,text/plain"
+  1038→            className="hidden"
+  1039→            onChange={(e) => {
+  1040→              const f = e.target.files?.[0];
+  1041→              if (f) void handleFile(f);
+  1042→              e.target.value = "";
+  1043→            }}
+  1044→            aria-label="Upload a PDF to annotate"
+  1045→          />
+  1046→          <button
+  1047→            onClick={() => setPicking((p) => !p)}
+  1048→            className="flex items-center gap-1.5 border border-gray-200 hover:border-blue-300 hover:text-[#2563EB] text-gray-700 text-xs font-bold px-3.5 py-2 rounded-lg transition-colors"
+  1049→          >
+  1050→            <Plus className="w-3.5 h-3.5" /> From saved papers
+  1051→            {savedPapers.length > 0 && (
+  1052→              <span className="text-[10px] font-bold bg-blue-100 text-blue-700 rounded-full px-1.5 py-0.5">
+  1053→                {savedPapers.length}
+  1054→              </span>
+  1055→            )}
+  1056→          </button>
+  1057→          {activeTitle && (
+  1058→            <span className="ml-auto text-xs text-gray-400 truncate max-w-[40%]" title={activeTitle}>
+  1059→              Reading: <b className="text-gray-600">{activeTitle.slice(0, 60)}{activeTitle.length > 60 ? "…" : ""}</b>
+  1060→            </span>
+  1061→          )}
+  1062→        </div>
+  1063→
+  1064→        {/* Saved-paper picker */}
+  1065→        {picking && (
+  1066→          <div className="bg-white border border-blue-200 rounded-xl p-3 mb-5 epi-fade-up">
+  1067→            <div className="flex items-center justify-between mb-2">
+  1068→              <p className="text-xs font-bold text-gray-700 uppercase tracking-wide">Pick a paper to read & annotate</p>
+  1069→              <button onClick={() => setPicking(false)} className="text-gray-400 hover:text-gray-700" aria-label="Close picker">
+  1070→                <X className="w-4 h-4" />
+  1071→              </button>
+  1072→            </div>
+  1073→            <div className="max-h-64 overflow-y-auto epi-scroll space-y-1.5 pr-1">
+  1074→              {savedPapers.length === 0 && (
+  1075→                <p className="text-xs text-gray-400 py-4 text-center">
+  1076→                  No saved papers yet — save some from Search first.
+  1077→                </p>
+  1078→              )}
+  1079→              {savedPapers.map((p) => {
+  1080→                const pubKey = pubKeyFromSource(p.source);
+  1081→                const hasPdf = p.pdfUrl ?? (p.url && /\.pdf($|\?)/i.test(p.url ?? ""));
+  1082→                return (
+  1083→                  <button
+  1084→                    key={p.id}
+  1085→                    onClick={() => {
+  1086→                      setActivePaper(p);
+  1087→                      setUpload(null);
+  1088→                      setPicking(false);
+  1089→                    }}
+  1090→                    className={cn(
+  1091→                      "w-full text-left rounded-lg border p-2.5 transition-colors flex items-center gap-2.5",
+  1092→                      activePaper?.id === p.id
+  1093→                        ? "border-blue-400 bg-blue-50"
+  1094→                        : "border-gray-200 hover:border-blue-300 bg-white"
+  1095→                    )}
+  1096→                  >
+  1097→                    <span className="w-12 h-8 rounded bg-white border border-gray-200 flex items-center justify-center px-1.5 shrink-0">
+  1098→                      {pubKey !== "default" ? (
+  1099→                        <PublicationLogo pub={pubKey} className="h-3.5" />
+  1100→                      ) : (
+  1101→                        <FileText className="w-3.5 h-3.5 text-gray-300" />
+  1102→                      )}
+  1103→                    </span>
+  1104→                    <span className="min-w-0 flex-1">
+  1105→                      <span className="block text-[12.5px] font-semibold text-gray-800 leading-snug truncate">
+  1106→                        {p.title}
+  1107→                      </span>
+  1108→                      <span className="block text-[10.5px] text-gray-400">
+  1109→                        {p.year} · {hasPdf ? "Open access — full paper loads" : p.openAccess ? "Open access" : "Paywalled — abstract only"}
+  1110→                      </span>
+  1111→                    </span>
+  1112→                    {hasPdf ? (
+  1113→                      <BookOpenCheck className="w-4 h-4 text-green-500 shrink-0" />
+  1114→                    ) : (
+  1115→                      <span className="w-4" />
+  1116→                    )}
+  1117→                  </button>
+  1118→                );
+  1119→              })}
+  1120→            </div>
+  1121→          </div>
+  1122→        )}
+  1123→
+  1124→        {!activeTitle ? (
+  1125→          <div className="bg-white border border-dashed border-gray-300 rounded-xl py-16 text-center px-6">
+  1126→            <NotebookPen className="w-10 h-10 text-gray-300 mb-3 mx-auto" />
+  1127→            <p className="text-base font-medium text-gray-600">Nothing open yet</p>
+  1128→            <p className="text-sm text-gray-400 mt-1 max-w-md mx-auto">
+  1129→              Upload a PDF you own, or pick one of your saved papers — open-access
+  1130→              papers load their <b>full text</b> right here for highlighting.
+  1131→            </p>
+  1132→          </div>
+  1133→        ) : (
+  1134→          <div
+  1135→            className={cn(
+  1136→              "grid gap-5 transition-[grid-template-columns] duration-300",
+  1137→              panelHidden || focusMode ? "grid-cols-1" : "grid-cols-1 lg:grid-cols-[1.25fr_0.75fr]"
+  1138→            )}
+  1139→          >
+  1140→            {/* LEFT: reading pane */}
+  1141→            <div className="bg-white border border-gray-200 rounded-xl shadow-sm overflow-hidden flex flex-col min-h-[520px]">
+  1142→              <div className="shrink-0 border-b border-gray-100 px-4 sm:px-5 py-3 flex items-center gap-2 flex-wrap">
+  1143→                {activePaper && pubKeyFromSource(activePaper.source) !== "default" && (
+  1144→                  <span className="w-14 h-9 rounded-lg bg-gray-50 border border-gray-200 flex items-center justify-center px-1.5">
+  1145→                    <PublicationLogo pub={pubKeyFromSource(activePaper.source)} className="h-4" title />
+  1146→                  </span>
+  1147→                )}
+  1148→                <div className="min-w-0 flex-1">
+  1149→                  <p className="text-[13.5px] font-bold text-gray-800 leading-snug">{activeTitle}</p>
+  1150→                  <p className="text-[11px] text-gray-400 mt-0.5">
+  1151→                    {activePaper ? (
+  1152→                      <>
+  1153→                        {activePaper.authors.split(",")[0]} et al. · {activePaper.year}
+  1154→                        {activePaper.journal ? ` · ${activePaper.journal}` : ""}
+  1155→                        {" · "}
+  1156→                        {pdfLink
+  1157→                          ? "full paper (PDF)"
+  1158→                          : activePaper.abstract
+  1159→                            ? "abstract (no open-access PDF)"
+  1160→                            : ""}
+  1161→                      </>
+  1162→                    ) : (
+  1163→                      <>Uploaded document · {upload?.words.toLocaleString()} words</>
+  1164→                    )}
+  1165→                  </p>
+  1166→                </div>
+  1167→                <div className="flex items-center gap-1.5 shrink-0">
+  1168→                  {activePaper && <SourceBadge source={activePaper.source} size="xs" />}
+  1169→                  {/* focus mode: hide the side panel, paper fills the width */}
+  1170→                  <button
+  1171→                    onClick={() => setFocusMode((f) => !f)}
+  1172→                    title={focusMode ? "Exit focus mode" : "Focus mode — hide the side panel"}
+  1173→                    aria-pressed={focusMode}
+  1174→                    className={cn(
+  1175→                      "p-1.5 rounded-lg border transition-colors",
+  1176→                      focusMode
+  1177→                        ? "bg-blue-50 border-blue-300 text-blue-700"
+  1178→                        : "border-gray-200 text-gray-400 hover:text-gray-700"
+  1179→                    )}
+  1180→                  >
+  1181→                    {focusMode ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+  1182→                  </button>
+  1183→                  {/* edit mode toggle */}
+  1184→                  <button
+  1185→                    onClick={() => {
+  1186→                      if (editing) {
+  1187→                        /* leaving edit mode → commit the edited html (marks
+  1188→                           were already stripped when editing began) */
+  1189→                        const html = docEditSnapshot.current ?? readingRef.current?.innerHTML;
+  1190→                        if (html) setDocEditedHtml(html);
+  1191→                      } else {
+  1192→                        /* entering edit mode → strip highlight marks so the
+  1193→                           edit buffer stays clean (re-applied on exit) */
+  1194→                        if (readingRef.current) removeAnnotationMarks(readingRef.current);
+  1195→                        docEditSnapshot.current = null;
+  1196→                      }
+  1197→                      setEditing((e) => !e);
+  1198→                      setSelection(null);
+  1199→                      setAiPanel(null);
+  1200→                      setNoteFor(null);
+  1201→                    }}
+  1202→                    title={editing ? "Done editing" : "Edit text (copy-paste & rework)"}
+  1203→                    aria-pressed={editing}
+  1204→                    className={cn(
+  1205→                      "p-1.5 rounded-lg border transition-colors",
+  1206→                      editing ? "bg-amber-50 border-amber-300 text-amber-700" : "border-gray-200 text-gray-400 hover:text-gray-700"
+  1207→                    )}
+  1208→                  >
+  1209→                    <Pencil className="w-3.5 h-3.5" />
+  1210→                  </button>
+  1211→                  {pdfLink && (
+  1212→                    <a
+  1213→                      href={pdfLink}
+  1214→                      target="_blank"
+  1215→                      rel="noopener noreferrer"
+  1216→                      className="flex items-center gap-1 text-[11px] font-bold text-blue-600 hover:underline"
+  1217→                    >
+  1218→                      <ExternalLink className="w-3 h-3" /> PDF
+  1219→                    </a>
+  1220→                  )}
+  1221→                </div>
+  1222→              </div>
+  1223→
+  1224→              {/* reading area */}
+  1225→              <div className="flex-1 overflow-y-auto epi-scroll px-4 sm:px-6 py-5">
+  1226→                {/* a restored session has the doc html but no pdf bytes —
+  1227→                   still render the editable document (pdf mode unavailable) */}
+  1228→                {pdfRenderSrc || docHtml ? (
+  1229→                  <>
+  1230→                    {/* mode switch: editable document (default) ↔ original PDF */}
+  1231→                    <div className="flex items-center gap-2 mb-3 flex-wrap">
+  1232→                      <div className="flex rounded-lg border border-gray-200 bg-gray-50 p-0.5">
+  1233→                        <button
+  1234→                          onClick={() => setReadMode("doc")}
+  1235→                          className={cn(
+  1236→                            "px-3 py-1.5 rounded-md text-[11.5px] font-bold transition-colors flex items-center gap-1.5",
+  1237→                            readMode === "doc" ? "bg-white text-blue-700 shadow-sm" : "text-gray-500 hover:text-gray-700"
+  1238→                          )}
+  1239→                        >
+  1240→                          <FileEdit className="w-3.5 h-3.5" /> Editable document
+  1241→                        </button>
+  1242→                        <button
+  1243→                          onClick={() => setReadMode("pdf")}
+  1244→                          disabled={!pdfRenderSrc}
+  1245→                          className={cn(
+  1246→                            "px-3 py-1.5 rounded-md text-[11.5px] font-bold transition-colors flex items-center gap-1.5",
+  1247→                            readMode === "pdf" ? "bg-white text-blue-700 shadow-sm" : "text-gray-500 hover:text-gray-700",
+  1248→                            !pdfRenderSrc && "opacity-40 cursor-not-allowed"
+  1249→                          )}
+  1250→                        >
+  1251→                          <FileText className="w-3.5 h-3.5" /> Original PDF
+  1252→                        </button>
+  1253→                      </div>
+  1254→                      {readMode === "pdf" && (
+  1255→                        <button
+  1256→                          onClick={() => setPdfFullscreen(true)}
+  1257→                          className="flex items-center gap-1 text-[11px] font-bold px-2.5 py-1.5 rounded-lg border border-gray-200 text-gray-500 hover:text-blue-700 hover:border-blue-300 transition-colors"
+  1258→                        >
+  1259→                          <Maximize2 className="w-3.5 h-3.5" /> Fullscreen
+  1260→                        </button>
+  1261→                      )}
+  1262→                      {readMode === "doc" && docxDownload && (
+  1263→                        <a
+  1264→                          href={`data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${docxDownload}`}
+  1265→                          download={`${(activeTitle ?? "paper").replace(/[^\w\s-]/g, "").slice(0, 60)}.docx`}
+  1266→                          className="flex items-center gap-1 text-[11px] font-bold px-2.5 py-1.5 rounded-lg border border-gray-200 text-gray-500 hover:text-blue-700 hover:border-blue-300 transition-colors"
+  1267→                        >
+  1268→                          <Download className="w-3.5 h-3.5" /> Word file
+  1269→                        </a>
+  1270→                      )}
+  1271→                      {readMode === "doc" && docMeta && (
+  1272→                        <span className="text-[10.5px] text-gray-400 font-semibold">
+  1273→                          {docMeta.words.toLocaleString()} words · {docMeta.figures} figures · {docMeta.tables} tables kept
+  1274→                        </span>
+  1275→                      )}
+  1276→                    </div>
+  1277→
+  1278→                    {readMode === "doc" ? (
+  1279→                      docBusy ? (
+  1280→                        <div className="py-16 flex flex-col items-center gap-3">
+  1281→                          <LensIcon className="w-8 h-8 text-blue-500" />
+  1282→                          <p className="text-sm font-semibold text-gray-600">Converting the PDF into an editable document…</p>
+  1283→                          <p className="text-xs text-gray-400 max-w-sm text-center">
+  1284→                            Rebuilding the layout — headings, tables and every figure — so you can highlight, note and edit it like a Word file.
+  1285→                          </p>
+  1286→                        </div>
+  1287→                      ) : docFailed ? (
+  1288→                        <div className="py-10 flex flex-col items-center gap-3">
+  1289→                          <p className="text-sm font-semibold text-gray-600 text-center">
+  1290→                            The editable conversion failed — the source was slow or unavailable.
+  1291→                          </p>
+  1292→                          <div className="flex items-center gap-2 flex-wrap justify-center">
+  1293→                            <button
+  1294→                              onClick={() => {
+  1295→                                setDocFailed(false);
+  1296→                                setConvertAttempt((a) => a + 1);
+  1297→                              }}
+  1298→                              className="bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold px-4 py-2 rounded-lg"
+  1299→                            >
+  1300→                              Retry conversion
+  1301→                            </button>
+  1302→                            <button
+  1303→                              onClick={() => setReadMode("pdf")}
+  1304→                              className="border border-gray-200 hover:border-blue-300 text-gray-600 hover:text-blue-700 text-xs font-bold px-4 py-2 rounded-lg transition-colors"
+  1305→                            >
+  1306→                              Read the original PDF instead
+  1307→                            </button>
+  1308→                          </div>
+  1309→                        </div>
+  1310→                      ) : docHtml ? (
+  1311→                        /* the converted document — selectable, highlightable, and
+  1312→                           editable (contentEditable) with figures inline. Highlights
+  1313→                           are applied to the LIVE DOM by the sync effect (real
+  1314→                           Ranges, survives cross-paragraph quotes). Entering edit
+  1315→                           mode serializes the DOM WITHOUT marks, so edited html
+  1316→                           stays clean; leaving it re-applies the marks. */
+  1317→                        <div
+  1318→                          ref={readingRef}
+  1319→                          contentEditable={editing}
+  1320→                          suppressContentEditableWarning
+  1321→                          spellCheck={false}
+  1322→                          onInput={(e) => {
+  1323→                            /* user typed in edit mode → snapshot the html (marks
+  1324→                               stripped) so React never re-renders away their work */
+  1325→                            if (!editing) return;
+  1326→                            const el = e.currentTarget as HTMLElement;
+  1327→                            docEditSnapshot.current = el.innerHTML;
+  1328→                          }}
+  1329→                          onBlur={(e) => {
+  1330→                            if (editing) setDocEditedHtml(e.currentTarget.innerHTML);
+  1331→                          }}
+  1332→                          className={cn(
+  1333→                            "paper-doc select-text",
+  1334→                            editing && "bg-amber-50/40 border border-amber-200 rounded-xl p-4 outline-none focus:border-amber-400"
+  1335→                          )}
+  1336→                          key={editing ? "editing-mode" : docEditedHtml ? "edited" : "fresh"}
+  1337→                          dangerouslySetInnerHTML={{ __html: docEditedHtml ?? docHtml }}
+  1338→                        />
+  1339→                      ) : null
+  1340→                    ) : pdfRenderSrc ? (
+  1341→                      <div ref={pdfLayerRef}>
+  1342→                        <PdfReader
+  1343→                          src={pdfRenderSrc}
+  1344→                          onSelection={(t) => {
+  1345→                            /* position the floating toolbar right above the
+  1346→                               real selection rect */
+  1347→                            const sel = window.getSelection();
+  1348→                            const rect = sel?.rangeCount ? sel.getRangeAt(0).getBoundingClientRect() : null;
+  1349→                            setSelection({
+  1350→                              text: t,
+  1351→                              x: rect ? rect.left + rect.width / 2 : window.innerWidth / 2,
+  1352→                              y: rect ? rect.top : 120,
+  1353→                            });
+  1354→                          }}
+  1355→                          onTextExtracted={(text) => setPaperText(text.replace(/\s+/g, " ").trim())}
+  1356→                        />
+  1357→                      </div>
+  1358→                    ) : null}
+  1359→                  </>
+  1360→                ) : editing ? (
+  1361→                  <>
+  1362→                    <p className="text-[11px] font-bold text-amber-600 uppercase tracking-wide mb-2">
+  1363→                      Edit mode — copy, paste and rework the text
+  1364→                    </p>
+  1365→                    <textarea
+  1366→                      value={activeBody}
+  1367→                      onChange={(e) => {
+  1368→                        if (upload) setUpload({ ...upload, text: e.target.value });
+  1369→                        else setPaperText(e.target.value);
+  1370→                      }}
+  1371→                      className="w-full min-h-[420px] bg-amber-50/40 border border-amber-200 rounded-xl p-4 text-[14px] leading-[1.85] text-gray-700 font-serif-epi outline-none focus:border-amber-400 resize-y"
+  1372→                      aria-label="Editable paper text"
+  1373→                    />
+  1374→                  </>
+  1375→                ) : (
+  1376→                  <>
+  1377→                    <p className="text-[11px] font-bold text-gray-400 uppercase tracking-wide mb-3">
+  1378→                      {upload ? "Uploaded document" : "Abstract"}
+  1379→                    </p>
+  1380→                    <div
+  1381→                      ref={readingRef}
+  1382→                      className="text-[14.5px] leading-[1.95] text-gray-700 font-serif-epi select-text"
+  1383→                    >
+  1384→                      {renderedSegments.map((seg, i) =>
+  1385→                        seg.ann ? (
+  1386→                          <mark
+  1387→                            key={i}
+  1388→                            className={cn("rounded px-0.5 cursor-pointer", HIGHLIGHT_STYLES[seg.ann.color].mark)}
+  1389→                            title={seg.ann.note ? `Your note: ${seg.ann.note}` : HIGHLIGHT_STYLES[seg.ann.color].label}
+  1390→                          >
+  1391→                            {seg.text}
+  1392→                          </mark>
+  1393→                        ) : (
+  1394→                          <span key={i} className="whitespace-pre-wrap">{seg.text}</span>
+  1395→                        )
+  1396→                      )}
+  1397→                    </div>
+  1398→                    {activePaper && !isOpenAccess && !upload && (
+  1399→                      <p className="text-[12px] text-gray-400 italic mt-4 border-t border-gray-100 pt-3">
+  1400→                        This paper is paywalled — you&apos;re reading the abstract. Upload the
+  1401→                        PDF from your library to annotate the full text.
+  1402→                      </p>
+  1403→                    )}
+  1404→                    {activePaper && isOpenAccess && !pdfLink && (
+  1405→                      <p className="text-[12px] text-gray-400 italic mt-4 border-t border-gray-100 pt-3">
+  1406→                        No open-access PDF link could be found for this record — showing
+  1407→                        the abstract.
+  1408→                      </p>
+  1409→                    )}
+  1410→                  </>
+  1411→                )}
+  1412→              </div>
+  1413→            </div>
+  1414→
+  1415→            {/* RIGHT: annotations + AI assistant — collapsible via the header
+  1416→                button (hover the right-edge rail or click Show to expand
+  1417→                again), fully hidden in focus mode */}
+  1418→            {!focusMode && (
+  1419→              <div
+  1420→                className={cn(
+  1421→                  "flex flex-col gap-4 transition-all duration-300",
+  1422→                  panelHidden && "lg:absolute lg:right-0 lg:top-0 lg:h-full lg:w-0 lg:opacity-0 lg:overflow-hidden lg:pointer-events-none"
+  1423→                )}
+  1424→              >
+  1425→                {/* panel header with hide/show control */}
+  1426→                <div className="flex items-center justify-between gap-2 bg-white border border-gray-200 rounded-xl shadow-sm px-4 py-2.5">
+  1427→                  <p className="text-xs font-bold text-gray-700 uppercase tracking-wide flex items-center gap-1.5">
+  1428→                    <StickyNote className="w-3.5 h-3.5 text-[#2563EB]" /> Highlights & notes
+  1429→                    {annotations.length > 0 && (
+  1430→                      <span className="text-[10px] font-bold bg-blue-100 text-blue-700 rounded-full px-1.5 py-0.5">
+  1431→                        {annotations.length}
+  1432→                      </span>
+  1433→                    )}
+  1434→                  </p>
+  1435→                  <div className="flex items-center gap-1.5">
+  1436→                    {annotations.length > 0 && (
+  1437→                      <button
+  1438→                        onClick={exportAnnotationsMarkdown}
+  1439→                        title="Export annotations as Markdown"
+  1440→                        className="p-1.5 rounded-lg border border-gray-200 text-gray-400 hover:text-blue-600 hover:border-blue-300 transition-colors"
+  1441→                      >
+  1442→                        <Download className="w-3.5 h-3.5" />
+  1443→                      </button>
+  1444→                    )}
+  1445→                    <button
+  1446→                      onClick={() => setPanelHidden((h) => !h)}
+  1447→                      title={panelHidden ? "Show the annotation panel" : "Hide the annotation panel"}
+  1448→                      aria-pressed={panelHidden}
+  1449→                      className="p-1.5 rounded-lg border border-gray-200 text-gray-400 hover:text-blue-600 hover:border-blue-300 transition-colors"
+  1450→                    >
+  1451→                      <PanelRight className="w-3.5 h-3.5" />
+  1452→                    </button>
+  1453→                  </div>
+  1454→                </div>
+  1455→
+  1456→                {/* hover rail: when hidden, hovering the right edge reveals the panel */}
+  1457→                {panelHidden && (
+  1458→                  <div
+  1459→                    className="hidden lg:block absolute right-0 top-16 bottom-0 w-10 group cursor-pointer"
+  1460→                    onMouseEnter={() => setPanelHidden(false)}
+  1461→                    aria-hidden
+  1462→                  >
+  1463→                    <div className="absolute right-1.5 top-1/2 -translate-y-1/2 bg-white border border-gray-200 shadow-lg rounded-l-lg px-1.5 py-4 flex flex-col items-center gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
+  1464→                      <StickyNote className="w-4 h-4 text-blue-500" />
+  1465→                      <span className="text-[10px] font-bold text-gray-500 [writing-mode:vertical-rl]">
+  1466→                        {annotations.length} notes
+  1467→                      </span>
+  1468→                    </div>
+  1469→                  </div>
+  1470→                )}
+  1471→
+  1472→                {/* explicit expand button — always visible while hidden (works
+  1473→                    on mobile and on touch, where there is no hover) */}
+  1474→                {panelHidden && (
+  1475→                  <button
+  1476→                    onClick={() => setPanelHidden(false)}
+  1477→                    className="flex items-center justify-center gap-2 bg-white border border-blue-200 hover:border-blue-400 hover:bg-blue-50 text-blue-700 text-xs font-bold py-2.5 rounded-xl shadow-sm transition-colors"
+  1478→                  >
+  1479→                    <PanelRightOpen className="w-4 h-4" />
+  1480→                    Show annotations & AI
+  1481→                    {annotations.length > 0 && (
+  1482→                      <span className="text-[10px] font-bold bg-blue-100 text-blue-700 rounded-full px-1.5 py-0.5">
+  1483→                        {annotations.length}
+  1484→                      </span>
+  1485→                    )}
+  1486→                  </button>
+  1487→                )}
+  1488→
+  1489→              {/* search + color filter (only with annotations) */}
+  1490→              {annotations.length > 1 && !panelHidden && (
+  1491→                <div className="bg-white border border-gray-200 rounded-xl shadow-sm px-3 py-2.5 space-y-2">
+  1492→                  <div className="relative">
+  1493→                    <Search className="w-3.5 h-3.5 text-gray-300 absolute left-2.5 top-1/2 -translate-y-1/2" />
+  1494→                    <input
+  1495→                      value={annSearch}
+  1496→                      onChange={(e) => setAnnSearch(e.target.value)}
+  1497→                      placeholder="Search quotes & notes…"
+  1498→                      className="w-full bg-gray-50 border border-gray-200 rounded-lg pl-8 pr-3 py-1.5 text-[12px] outline-none focus:border-blue-400"
+  1499→                      aria-label="Search annotations"
+  1500→                    />
+  1501→                  </div>
+  1502→                  <div className="flex items-center gap-1.5 flex-wrap">
+  1503→                    <button
+  1504→                      onClick={() => setAnnFilter("all")}
+  1505→                      className={cn(
+  1506→                        "text-[10.5px] font-bold px-2.5 py-1 rounded-full border transition-colors",
+  1507→                        annFilter === "all"
+  1508→                          ? "bg-gray-800 border-gray-800 text-white"
+  1509→                          : "border-gray-200 text-gray-500 hover:border-gray-400"
+  1510→                      )}
+  1511→                    >
+  1512→                      All
+  1513→                    </button>
+  1514→                    {(Object.keys(HIGHLIGHT_STYLES) as HighlightColor[]).map((c) => {
+  1515→                      const count = annotations.filter((a) => a.color === c).length;
+  1516→                      if (!count) return null;
+  1517→                      return (
+  1518→                        <button
+  1519→                          key={c}
+  1520→                          onClick={() => setAnnFilter(annFilter === c ? "all" : c)}
+  1521→                          title={HIGHLIGHT_STYLES[c].label}
+  1522→                          className={cn(
+  1523→                            "flex items-center gap-1 text-[10.5px] font-bold px-2.5 py-1 rounded-full border transition-colors",
+  1524→                            annFilter === c
+  1525→                              ? "bg-gray-800 border-gray-800 text-white"
+  1526→                              : "border-gray-200 text-gray-500 hover:border-gray-400"
+  1527→                          )}
+  1528→                        >
+  1529→                          <span className={cn("w-2 h-2 rounded-full", HIGHLIGHT_STYLES[c].chip)} />
+  1530→                          {HIGHLIGHT_STYLES[c].label} {count}
+  1531→                        </button>
+  1532→                      );
+  1533→                    })}
+  1534→                  </div>
+  1535→                </div>
+  1536→              )}
+  1537→
+  1538→              {/* annotation list */}
+  1539→              <div className="space-y-2.5">
+  1540→                {annotations.length === 0 && (
+  1541→                  <div className="border border-dashed border-gray-300 rounded-xl py-6 text-center bg-white/60">
+  1542→                    <Highlighter className="w-6 h-6 text-gray-300 mx-auto mb-1.5" />
+  1543→                    <p className="text-xs text-gray-400">No annotations yet — select text in the paper to start.</p>
+  1544→                  </div>
+  1545→                )}
+  1546→                {annotations.length > 0 && visibleAnnotations.length === 0 && (
+  1547→                  <div className="border border-dashed border-gray-300 rounded-xl py-6 text-center bg-white/60">
+  1548→                    <Search className="w-5 h-5 text-gray-300 mx-auto mb-1.5" />
+  1549→                    <p className="text-xs text-gray-400">No annotations match your search or filter.</p>
+  1550→                  </div>
+  1551→                )}
+  1552→                {visibleAnnotations.map((a) => (
+  1553→                  <div key={a.id} className="bg-white border border-gray-200 rounded-xl p-3.5 shadow-sm epi-fade-up">
+  1554→                    <div className="flex items-start justify-between gap-2">
+  1555→                      {/* click the quote → jump to (and flash) its mark in the doc */}
+  1556→                      <p
+  1557→                        className="text-[12.5px] font-serif-epi italic text-gray-700 leading-snug cursor-pointer hover:text-blue-800"
+  1558→                        onClick={() => setJumpAnnId(a.id)}
+  1559→                        title="Show this passage in the paper"
+  1560→                      >
+  1561→                        <span className={cn("inline-block w-2 h-2 rounded-full mr-1.5", HIGHLIGHT_STYLES[a.color].chip)} />
+  1562→                        “{a.quote.length > 180 ? a.quote.slice(0, 180) + "…" : a.quote}”
+  1563→                      </p>
+  1564→                      <div className="flex gap-1 shrink-0">
+  1565→                        <button
+  1566→                          onClick={() => {
+  1567→                            /* edit this annotation's note */
+  1568→                            setEditingAnnId(a.id);
+  1569→                            setNoteFor(a.quote);
+  1570→                            setNewNote(a.note);
+  1571→                            setColor(a.color);
+  1572→                            const el = document.querySelector(`[data-ann-id="${a.id}"]`);
+  1573→                            const r = el instanceof HTMLElement ? el.getBoundingClientRect() : null;
+  1574→                            setNoteAnchor(r ? { x: r.left + r.width / 2, y: r.top } : null);
+  1575→                          }}
+  1576→                          className="text-gray-300 hover:text-blue-500"
+  1577→                          aria-label="Edit note"
+  1578→                        >
+  1579→                          <Pencil className="w-3.5 h-3.5" />
+  1580→                        </button>
+  1581→                        <button
+  1582→                          onClick={() => {
+  1583→                            void navigator.clipboard.writeText(a.quote);
+  1584→                            toast({ title: "Copied" });
+  1585→                          }}
+  1586→                          className="text-gray-300 hover:text-blue-500"
+  1587→                          aria-label="Copy quote"
+  1588→                        >
+  1589→                          <Copy className="w-3.5 h-3.5" />
+  1590→                        </button>
+  1591→                        <button
+  1592→                          onClick={() => setAnnotations((l) => l.filter((x) => x.id !== a.id))}
+  1593→                          className="text-gray-300 hover:text-red-500"
+  1594→                          aria-label="Delete annotation"
+  1595→                        >
+  1596→                          <Trash2 className="w-3.5 h-3.5" />
+  1597→                        </button>
+  1598→                      </div>
+  1599→                    </div>
+  1600→                    {a.note && <p className="text-[12.5px] text-gray-600 leading-relaxed mt-2">{a.note}</p>}
+  1601→                    <div className="flex items-center gap-3 mt-2 flex-wrap">
+  1602→                      <button
+  1603→                        onClick={() => void askAI(`What does this passage mean and why does it matter? "${a.quote}"`, a.quote)}
+  1604→                        disabled={chatBusy}
+  1605→                        className="flex items-center gap-1 text-[11px] font-bold text-blue-600 hover:text-blue-800 disabled:opacity-50"
+  1606→                      >
+  1607→                        <Sparkles className="w-3 h-3" /> Ask AI
+  1608→                      </button>
+  1609→                      {!a.aiInsight && (
+  1610→                        <button
+  1611→                          onClick={() => void enrichAnnotation(a)}
+  1612→                          disabled={aiBusy !== null}
+  1613→                          className="flex items-center gap-1 text-[11px] font-bold text-gray-400 hover:text-blue-600 disabled:opacity-50"
+  1614→                        >
+  1615→                          {aiBusy === a.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <MessageSquarePlus className="w-3 h-3" />}
+  1616→                          {aiBusy === a.id ? "AI reading…" : "AI context"}
+  1617→                        </button>
+  1618→                      )}
+  1619→                    </div>
+  1620→                    {a.aiInsight && (
+  1621→                      <div className="mt-2 bg-gradient-to-r from-blue-50 to-cyan-50 border border-blue-100 rounded-lg px-3 py-2">
+  1622→                        <p className="text-[10px] font-bold text-blue-600 uppercase tracking-wide flex items-center gap-1 mb-0.5">
+  1623→                          <Sparkles className="w-3 h-3" /> AI context
+  1624→                        </p>
+  1625→                        <p className="text-[12px] text-gray-600 leading-relaxed">{a.aiInsight}</p>
+  1626→                      </div>
+  1627→                    )}
+  1628→                  </div>
+  1629→                ))}
+  1630→              </div>
+  1631→
+  1632→              {/* AI assistant chat */}
+  1633→              <div className="bg-white border border-gray-200 rounded-xl shadow-sm flex flex-col overflow-hidden">
+  1634→                <div className="px-4 py-2.5 border-b border-gray-100 flex items-center gap-2">
+  1635→                  <span className="w-6 h-6 rounded-lg bg-gradient-to-br from-blue-500 to-cyan-400 flex items-center justify-center">
+  1636→                    <Sparkles className="w-3.5 h-3.5 text-white" />
+  1637→                  </span>
+  1638→                  <p className="text-xs font-bold text-gray-700">AI assistant</p>
+  1639→                  <span className="text-[10px] text-gray-400 ml-auto">reads along with you</span>
+  1640→                </div>
+  1641→                <div ref={chatScrollRef} className="h-56 overflow-y-auto epi-scroll px-4 py-3 space-y-2.5">
+  1642→                  {chat.length === 0 && !chatBusy && (
+  1643→                    <div className="text-center py-4">
+  1644→                      <p className="text-[12px] text-gray-400 mb-2.5">
+  1645→                        Ask anything about <b className="text-gray-600">{activeTitle?.slice(0, 40)}…</b>
+  1646→                      </p>
+  1647→                      <div className="flex flex-wrap justify-center gap-1.5">
+  1648→                        {["Summarize the paper", "What are the methods?", "Main limitations?", "Key results?"].map((q) => (
+  1649→                          <button
+  1650→                            key={q}
+  1651→                            onClick={() => void askAI(q)}
+  1652→                            className="text-[11px] font-semibold text-blue-600 bg-blue-50 border border-blue-100 rounded-full px-3 py-1.5 hover:bg-blue-100 transition-colors"
+  1653→                          >
+  1654→                            {q}
+  1655→                          </button>
+  1656→                        ))}
+  1657→                      </div>
+  1658→                    </div>
+  1659→                  )}
+  1660→                  {chat.map((m, i) => (
+  1661→                    <div
+  1662→                      key={i}
+  1663→                      className={cn(
+  1664→                        "max-w-[88%] rounded-xl px-3 py-2 text-[12.5px] leading-relaxed epi-fade-up",
+  1665→                        m.role === "user"
+  1666→                          ? "ml-auto bg-blue-600 text-white rounded-br-sm"
+  1667→                          : "mr-auto bg-gray-100 text-gray-700 rounded-bl-sm"
+  1668→                      )}
+  1669→                    >
+  1670→                      {m.content}
+  1671→                    </div>
+  1672→                  ))}
+  1673→                  {chatBusy && (
+  1674→                    <div className="mr-auto flex items-center gap-2 text-[12px] text-gray-400 bg-gray-100 rounded-xl px-3 py-2 w-max">
+  1675→                      <LensIcon className="text-blue-500" /> thinking…
+  1676→                    </div>
+  1677→                  )}
+  1678→                </div>
+  1679→                <div className="p-2.5 border-t border-gray-100 flex items-center gap-2">
+  1680→                  <input
+  1681→                    value={chatInput}
+  1682→                    onChange={(e) => setChatInput(e.target.value)}
+  1683→                    onKeyDown={(e) => {
+  1684→                      if (e.key === "Enter" && !e.shiftKey) {
+  1685→                        e.preventDefault();
+  1686→                        sendChat();
+  1687→                      }
+  1688→                    }}
+  1689→                    placeholder="Ask about the paper…"
+  1690→                    className="flex-1 bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-[13px] outline-none focus:border-blue-400"
+  1691→                    aria-label="Ask the AI assistant"
+  1692→                  />
+  1693→                  <button
+  1694→                    onClick={sendChat}
+  1695→                    disabled={chatBusy || !chatInput.trim()}
+  1696→                    className="bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white rounded-lg p-2.5 transition-colors"
+  1697→                    aria-label="Send question"
+  1698→                  >
+  1699→                    <Send className="w-4 h-4" />
+  1700→                  </button>
+  1701→                </div>
+  1702→              </div>
+  1703→
+  1704→              {/* send to write */}
+  1705→              {annotations.length > 0 && (
+  1706→                <div className="bg-gradient-to-r from-blue-50 to-cyan-50 border border-blue-200 rounded-xl p-4 epi-fade-up">
+  1707→                  <p className="text-xs font-bold text-gray-700 mb-1 flex items-center gap-1.5">
+  1708→                    <Send className="w-3.5 h-3.5 text-[#2563EB]" /> Ready for your paper
+  1709→                  </p>
+  1710→                  <p className="text-[11.5px] text-gray-500 leading-relaxed mb-2.5">
+  1711→                    {annotations.length} annotation{annotations.length === 1 ? "" : "s"} on “{activeTitle?.slice(0, 40)}…” —
+  1712→                    AI will draft a synthesis and insert it into your Write document.
+  1713→                  </p>
+  1714→                  <button
+  1715→                    onClick={() => void sendToWrite()}
+  1716→                    disabled={sending}
+  1717→                    className="w-full flex items-center justify-center gap-1.5 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-white text-xs font-bold py-2.5 rounded-lg transition-colors"
+  1718→                  >
+  1719→                    {sending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ArrowRight className="w-3.5 h-3.5" />}
+  1720→                    {sending ? "Drafting with AI…" : "Send to Write with AI"}
+  1721→                  </button>
+  1722→                </div>
+  1723→              )}
+  1724→              </div>
+  1725→            )}
+  1726→          </div>
+  1727→        )}
+  1728→      </div>
+  1729→
+  1730→      {/* fullscreen original-PDF overlay */}
+  1731→      {pdfFullscreen && pdfRenderSrc && (
+  1732→        <div className="fixed inset-0 z-[70] bg-gray-900/95 backdrop-blur-sm flex flex-col">
+  1733→          <div className="shrink-0 flex items-center justify-between px-4 py-2.5 bg-gray-900">
+  1734→            <p className="text-sm font-bold text-white truncate pr-4">{activeTitle}</p>
+  1735→            <button
+  1736→              onClick={() => setPdfFullscreen(false)}
+  1737→              className="p-2 rounded-lg hover:bg-white/10 text-gray-300 hover:text-white transition-colors"
+  1738→              aria-label="Exit fullscreen"
+  1739→            >
+  1740→              <X className="w-5 h-5" />
+  1741→            </button>
+  1742→          </div>
+  1743→          <div className="flex-1 overflow-hidden p-3 sm:p-6">
+  1744→            <div className="h-full max-w-5xl mx-auto flex flex-col" ref={pdfLayerRef}>
+  1745→              <PdfReader
+  1746→                src={pdfRenderSrc}
+  1747→                className="flex-1 h-full"
+  1748→                onSelection={(t) => {
+  1749→                  /* highlight toolbar positions above the real selection */
+  1750→                  const sel = window.getSelection();
+  1751→                  const rect = sel?.rangeCount ? sel.getRangeAt(0).getBoundingClientRect() : null;
+  1752→                  setSelection({
+  1753→                    text: t,
+  1754→                    x: rect ? rect.left + rect.width / 2 : window.innerWidth / 2,
+  1755→                    y: rect ? rect.top : 120,
+  1756→                  });
+  1757→                }}
+  1758→              />
+  1759→            </div>
+  1760→          </div>
+  1761→        </div>
+  1762→      )}
+  1763→
+  1764→      {/* floating selection toolbar — clamped so it's always fully visible */}
+  1765→      {selection && (
+  1766→        <div
+  1767→          data-sel-toolbar
+  1768→          className="fixed z-50"
+  1769→          style={{
+  1770→            left: Math.min(Math.max(selection.x, 150), window.innerWidth - 150),
+  1771→            top: Math.min(Math.max(selection.y - 12, 64), window.innerHeight - 60),
+  1772→          }}
+  1773→        >
+  1774→          <div className="flex items-center gap-0.5 bg-gray-900/95 backdrop-blur rounded-xl shadow-2xl px-2 py-1.5 epi-fade-up -translate-x-1/2">
+  1775→            {(Object.keys(HIGHLIGHT_STYLES) as HighlightColor[]).map((c) => (
+  1776→              <button
+  1777→                key={c}
+  1778→                onClick={() => addHighlight(c)}
+  1779→                title={`Highlight — ${HIGHLIGHT_STYLES[c].label}`}
+  1780→                aria-label={`Highlight ${HIGHLIGHT_STYLES[c].label}`}
+  1781→                className={cn("w-6 h-6 rounded-full border-2 border-white/40 hover:scale-110 transition-transform", HIGHLIGHT_STYLES[c].chip)}
+  1782→              />
+  1783→            ))}
+  1784→            <span className="w-px h-5 bg-white/20 mx-1" />
+  1785→            <button
+  1786→              onClick={() => {
+  1787→                setColor("yellow");
+  1788→                setNoteFor(selection.text);
+  1789→                setNoteAnchor({ x: selection.x, y: selection.y });
+  1790→                setEditingAnnId(null);
+  1791→              }}
+  1792→              className="flex items-center gap-1 text-[11px] font-bold text-white hover:text-blue-300 px-2 py-1"
+  1793→              title="Attach a note to this passage"
+  1794→            >
+  1795→              <MessageSquarePlus className="w-3.5 h-3.5" /> Note
+  1796→            </button>
+  1797→            <button
+  1798→              onClick={() => {
+  1799→                /* inline AI panel right at the selection (not the side chat) */
+  1800→                setAiPanel({ quote: selection.text, x: selection.x, y: selection.y });
+  1801→                setAiPanelInput("");
+  1802→                setSelection(null);
+  1803→                setNoteFor(null);
+  1804→              }}
+  1805→              className="flex items-center gap-1 text-[11px] font-bold text-white hover:text-blue-300 px-2 py-1"
+  1806→              title="Ask the AI about this passage — opens right here"
+  1807→            >
+  1808→              <Sparkles className="w-3.5 h-3.5" /> Ask AI
+  1809→            </button>
+  1810→            <button
+  1811→              onClick={() => {
+  1812→                void navigator.clipboard.writeText(selection.text);
+  1813→                toast({ title: "Copied" });
+  1814→                setSelection(null);
+  1815→              }}
+  1816→              className="flex items-center gap-1 text-[11px] font-bold text-white hover:text-blue-300 px-2 py-1"
+  1817→              title="Copy the selected text"
+  1818→            >
+  1819→              <Copy className="w-3.5 h-3.5" /> Copy
+  1820→            </button>
+  1821→          </div>
+  1822→        </div>
+  1823→      )}
+  1824→
+  1825→      {/* floating note editor — anchored to the passage (selection or mark) */}
+  1826→      {noteFor && (noteAnchor || selection) && (
+  1827→        <div
+  1828→          data-note-editor
+  1829→          className="fixed z-50 w-[320px] max-w-[calc(100vw-24px)]"
+  1830→          style={{
+  1831→            left: Math.min(
+  1832→              Math.max((noteAnchor ?? selection!).x, 170),
+  1833→              window.innerWidth - 170
+  1834→            ),
+  1835→            top: Math.min(Math.max((noteAnchor ?? selection!).y - 8, 64), window.innerHeight - 140),
+  1836→          }}
+  1837→        >
+  1838→          <div className="bg-white border border-blue-200 rounded-xl shadow-2xl p-3.5 epi-fade-up -translate-x-1/2">
+  1839→            <div className="flex items-start justify-between gap-2 mb-2">
+  1840→              <p className="text-[11px] font-serif-epi italic text-blue-800 leading-snug line-clamp-3">
+  1841→                “{noteFor.slice(0, 140)}{noteFor.length > 140 ? "…" : ""}”
+  1842→              </p>
+  1843→              <button
+  1844→                onClick={() => {
+  1845→                  setNoteFor(null);
+  1846→                  setNewNote("");
+  1847→                  setEditingAnnId(null);
+  1848→                  setNoteAnchor(null);
+  1849→                }}
+  1850→                className="text-gray-300 hover:text-gray-600 shrink-0"
+  1851→                aria-label="Close note editor"
+  1852→              >
+  1853→                <X className="w-4 h-4" />
+  1854→              </button>
+  1855→            </div>
+  1856→            <textarea
+  1857→              value={newNote}
+  1858→              onChange={(e) => setNewNote(e.target.value)}
+  1859→              rows={3}
+  1860→              autoFocus
+  1861→              placeholder="Your note — why does this passage matter?"
+  1862→              className="w-full bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-[13px] text-gray-700 outline-none focus:border-blue-400 resize-none"
+  1863→              aria-label="Note for the selected passage"
+  1864→            />
+  1865→            <div className="flex items-center gap-1.5 flex-wrap mt-2">
+  1866→              {(Object.keys(HIGHLIGHT_STYLES) as HighlightColor[]).map((c) => (
+  1867→                <button
+  1868→                  key={c}
+  1869→                  onClick={() => setColor(c)}
+  1870→                  title={HIGHLIGHT_STYLES[c].label}
+  1871→                  aria-label={`Highlight color: ${HIGHLIGHT_STYLES[c].label}`}
+  1872→                  className={cn(
+  1873→                    "w-6 h-6 rounded-full border-2 transition-all",
+  1874→                    HIGHLIGHT_STYLES[c].chip,
+  1875→                    color === c ? "border-gray-700 scale-110" : "border-white"
+  1876→                  )}
+  1877→                />
+  1878→              ))}
+  1879→              <div className="ml-auto flex items-center gap-1.5">
+  1880→                {editingAnnId && (
+  1881→                  <button
+  1882→                    onClick={deleteAnnotationEdit}
+  1883→                    className="flex items-center gap-1 border border-red-200 text-red-600 hover:bg-red-50 text-[11px] font-bold px-2.5 py-1.5 rounded-lg transition-colors"
+  1884→                  >
+  1885→                    <Trash2 className="w-3.5 h-3.5" /> Delete
+  1886→                  </button>
+  1887→                )}
+  1888→                <button
+  1889→                  onClick={saveAnnotationEdit}
+  1890→                  className="flex items-center gap-1 bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[11px] font-bold px-3 py-1.5 rounded-lg transition-colors"
+  1891→                >
+  1892→                  <Check className="w-3.5 h-3.5" /> {editingAnnId ? "Update" : "Save"}
+  1893→                </button>
+  1894→              </div>
+  1895→            </div>
+  1896→          </div>
+  1897→        </div>
+  1898→      )}
+  1899→
+  1900→      {/* inline AI panel — appears AT the selection, hides when not used */}
+  1901→      {aiPanel && (
+  1902→        <div
+  1903→          data-ai-panel
+  1904→          className="fixed z-50 w-[380px] max-w-[calc(100vw-24px)]"
+  1905→          style={{
+  1906→            left: Math.min(Math.max(aiPanel.x, 200), window.innerWidth - 200),
+  1907→            top: Math.min(Math.max(aiPanel.y - 8, 64), window.innerHeight - 220),
+  1908→          }}
+  1909→        >
+  1910→          <div className="bg-white border border-blue-200 rounded-xl shadow-2xl overflow-hidden epi-fade-up -translate-x-1/2">
+  1911→            <div className="flex items-center gap-2 px-3.5 py-2 border-b border-gray-100 bg-gradient-to-r from-blue-50 to-cyan-50">
+  1912→              <span className="w-6 h-6 rounded-lg bg-gradient-to-br from-blue-500 to-cyan-400 flex items-center justify-center shrink-0">
+  1913→                <Sparkles className="w-3.5 h-3.5 text-white" />
+  1914→              </span>
+  1915→              <p className="text-[11.5px] font-bold text-gray-700">Ask about this passage</p>
+  1916→              <button
+  1917→                onClick={() => setAiPanel(null)}
+  1918→                className="ml-auto text-gray-300 hover:text-gray-600"
+  1919→                aria-label="Close AI panel"
+  1920→              >
+  1921→                <X className="w-4 h-4" />
+  1922→              </button>
+  1923→            </div>
+  1924→            <div className="px-3.5 py-2 border-b border-gray-100">
+  1925→              <p className="text-[11px] font-serif-epi italic text-blue-800 leading-snug line-clamp-2">
+  1926→                “{aiPanel.quote.slice(0, 120)}{aiPanel.quote.length > 120 ? "…" : ""}”
+  1927→              </p>
+  1928→            </div>
+  1929→            <div className="px-3.5 py-3 space-y-2">
+  1930→              {/* AI develop-selection: transform the text and insert back */}
+  1931→              <p className="text-[10px] font-bold text-gray-400 uppercase tracking-wide">Develop with AI</p>
+  1932→              <div className="grid grid-cols-4 gap-1.5">
+  1933→                {([
+  1934→                  ["expand", "Expand"],
+  1935→                  ["simplify", "Simplify"],
+  1936→                  ["rewrite", "Rewrite"],
+  1937→                  ["critique", "Critique"],
+  1938→                ] as const).map(([kind, label]) => (
+  1939→                  <button
+  1940→                    key={kind}
+  1941→                    onClick={() => void runTransform(kind, aiPanel.quote)}
+  1942→                    className={cn(
+  1943→                      "text-[11px] font-bold rounded-lg px-1 py-1.5 border transition-colors",
+  1944→                      aiTransform?.kind === kind && aiTransform.quote === aiPanel.quote
+  1945→                        ? "bg-blue-600 border-blue-600 text-white"
+  1946→                        : "bg-white border-blue-200 text-blue-700 hover:bg-blue-50"
+  1947→                    )}
+  1948→                  >
+  1949→                    {label}
+  1950→                  </button>
+  1951→                ))}
+  1952→              </div>
+  1953→              {/* the finished transform → review + insert into the doc */}
+  1954→              {transformResult && transformResult.quote === aiPanel.quote && (
+  1955→                <div className="bg-green-50 border border-green-200 rounded-lg p-2.5 space-y-2 epi-fade-up">
+  1956→                  <p className="text-[10px] font-bold text-green-700 uppercase tracking-wide">
+  1957→                    AI {transformResult.kind} — review & insert
+  1958→                  </p>
+  1959→                  <p className="text-[12px] text-gray-700 leading-relaxed max-h-40 overflow-y-auto">
+  1960→                    {transformResult.text}
+  1961→                  </p>
+  1962→                  <div className="flex items-center gap-1.5">
+  1963→                    <button
+  1964→                      onClick={insertTransformResult}
+  1965→                      className="flex-1 flex items-center justify-center gap-1 bg-green-600 hover:bg-green-700 text-white text-[11px] font-bold py-1.5 rounded-lg transition-colors"
+  1966→                    >
+  1967→                      <ArrowDownToLine className="w-3.5 h-3.5" /> Insert into document
+  1968→                    </button>
+  1969→                    <button
+  1970→                      onClick={() => setTransformResult(null)}
+  1971→                      className="border border-gray-200 text-gray-500 hover:text-gray-700 text-[11px] font-bold px-2.5 py-1.5 rounded-lg transition-colors"
+  1972→                    >
+  1973→                      Discard
+  1974→                    </button>
+  1975→                  </div>
+  1976→                </div>
+  1977→              )}
+  1978→              {aiTransform?.busy && aiTransform.quote === aiPanel.quote && (
+  1979→                <div className="flex items-center gap-2 text-[12px] text-gray-500 bg-gray-50 rounded-lg px-3 py-2">
+  1980→                  <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-500" /> Developing the passage…
+  1981→                </div>
+  1982→              )}
+  1983→              <p className="text-[10px] font-bold text-gray-400 uppercase tracking-wide pt-1">Ask about it</p>
+  1984→              {(["Explain this passage simply", "Why does it matter?", "Find related concepts in the paper"] as const).map(
+  1985→                (q) => (
+  1986→                  <button
+  1987→                    key={q}
+  1988→                    onClick={() => {
+  1989→                      void askAI(`${q}: "${aiPanel.quote}"`, aiPanel.quote);
+  1990→                      setAiPanel(null);
+  1991→                    }}
+  1992→                    className="w-full text-left text-[11.5px] font-semibold text-blue-700 bg-blue-50 border border-blue-100 rounded-lg px-3 py-1.5 hover:bg-blue-100 transition-colors"
+  1993→                  >
+  1994→                    {q}
+  1995→                  </button>
+  1996→                )
+  1997→              )}
+  1998→              <div className="flex items-center gap-1.5">
+  1999→                <input
+  2000→                  value={aiPanelInput}
+
+[showing lines 1-2000 of 2034; use offset=2001 with limit to continue reading]

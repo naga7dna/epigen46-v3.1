@@ -1,0 +1,28 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "content": "1) **Yes**, the sidebar is taking up too much space. It occupies roughly 60-65% of the 390px width, leaving the \"Topic Map\" area extremely cramped and difficult to read.\n2) **Yes**, content is being cut off and overlapping. The main heading \"Topic Map\" is partially obscured, the descriptive text on the right is truncated, and the \"FEEDBACK\" tab overlaps the text content.\n3) **No**, the mind map itself is not visible with nodes. The area designated for the map appears empty, showing only a search bar, a \"Search\" button, and a \"Controls\" dropdown, but no actual graphical nodes or connections are displayed.",
+        "role": "assistant"
+      }
+    }
+  ],
+  "created": 1793121307,
+  "id": "20261028011505cb2d96479ac142e1",
+  "model": "glm-5v-turbo",
+  "object": "chat.completion",
+  "request_id": "20261028011505cb2d96479ac142e1",
+  "usage": {
+    "completion_tokens": 144,
+    "completion_tokens_details": {
+      "reasoning_tokens": 0
+    },
+    "prompt_tokens": 459,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    },
+    "total_tokens": 603
+  }
+}

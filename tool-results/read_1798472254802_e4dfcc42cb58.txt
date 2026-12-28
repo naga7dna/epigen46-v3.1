@@ -1,0 +1,699 @@
+     1→import { NextRequest, NextResponse } from "next/server";
+     2→import { spawn } from "child_process";
+     3→import path from "path";
+     4→import fs from "fs/promises";
+     5→import os from "os";
+     6→import mammoth from "mammoth";
+     7→
+     8→export const maxDuration = 120;
+     9→
+    10→/**
+    11→ * POST /api/annotate/convert  { url?, filename? }  (multipart with `file` also accepted)
+    12→ *
+    13→ * Converts a paper into an EDITABLE document that preserves the original
+    14→ * layout and figures, for the Annotate workspace. Two pipelines:
+    15→ *
+    16→ *  A. Europe PMC JATS XML → HTML (PubMed/PMC papers — figures fetched from
+    17→ *     the EPMC image service, structure from the real article XML; immune
+    18→ *     to PMC's browser-check on direct PDF URLs)
+    19→ *  B. PDF → pdf2docx (PyMuPDF) → .docx → mammoth → HTML with figures as
+    20→ *     inline base64 <img> tags (arXiv, uploads, any true PDF URL)
+    21→ *
+    22→ * The browser renders that HTML in a document view, so the user can
+    23→ * select, highlight, note and EDIT the paper while figures, tables and
+    24→ * the original structure stay as the publisher laid them out.
+    25→ */
+    26→
+    27→const ALLOWED = [
+    28→  "semanticscholar.org",
+    29→  "arxiv.org",
+    30→  "ncbi.nlm.nih.gov",
+    31→  "europepmc.org",
+    32→  "ebi.ac.uk",
+    33→  "pmc.ncbi.nlm.nih.gov",
+    34→  "biorxiv.org",
+    35→  "medrxiv.org",
+    36→  "doi.org",
+    37→  "nature.com",
+    38→  "science.org",
+    39→  "cell.com",
+    40→  "thelancet.com",
+    41→  "plos.org",
+    42→  "frontiersin.org",
+    43→  "mdpi.com",
+    44→  "springer.com",
+    45→  "wiley.com",
+    46→  "sciencedirect.com",
+    47→];
+    48→
+    49→type PdfInput = { bytes: Uint8Array; name: string; url?: string };
+    50→
+    51→async function fetchPdfBytes(req: NextRequest): Promise<PdfInput | { error: string; status: number }> {
+    52→  const ctype = req.headers.get("content-type") ?? "";
+    53→
+    54→  /* 1. multipart upload */
+    55→  if (ctype.includes("multipart/form-data")) {
+    56→    const form = await req.formData();
+    57→    const file = form.get("file");
+    58→    if (!(file instanceof File)) return { error: "no file field", status: 400 };
+    59→    if (file.size > 25 * 1024 * 1024) return { error: "pdf-too-large", status: 413 };
+    60→    const bytes = new Uint8Array(await file.arrayBuffer());
+    61→    if (!(bytes[0] === 0x25 && bytes[1] === 0x50)) return { error: "not-a-pdf", status: 415 };
+    62→    return { bytes, name: file.name || "paper.pdf" };
+    63→  }
+    64→
+    65→  /* 2. JSON body: { url } or { dataUrl } */
+    66→  const body = (await req.json().catch(() => ({}))) as { url?: string; dataUrl?: string };
+    67→  if (body.dataUrl) {
+    68→    const m = /^data:application\/pdf;base64,(.+)$/.exec(body.dataUrl.trim());
+    69→    if (!m) return { error: "invalid dataUrl", status: 400 };
+    70→    const bytes = Uint8Array.from(Buffer.from(m[1], "base64"));
+    71→    if (bytes.byteLength > 25 * 1024 * 1024) return { error: "pdf-too-large", status: 413 };
+    72→    if (!(bytes[0] === 0x25 && bytes[1] === 0x50)) return { error: "not-a-pdf", status: 415 };
+    73→    return { bytes, name: "paper.pdf" };
+    74→  }
+    75→  if (body.url) {
+    76→    let host = "";
+    77→    try {
+    78→      host = new URL(body.url).hostname.toLowerCase();
+    79→    } catch {
+    80→      return { error: "invalid url", status: 400 };
+    81→    }
+    82→    if (!ALLOWED.some((h) => host === h || host.endsWith("." + h))) {
+    83→      return { error: "host not allowed", status: 403 };
+    84→    }
+    85→    const res = await fetch(body.url, {
+    86→      headers: { "User-Agent": "epigen46-research/1.0 (open-access PDF reader)" },
+    87→      signal: AbortSignal.timeout(30000),
+    88→    });
+    89→    if (!res.ok) return { error: "pdf-fetch-failed", status: 502 };
+    90→    const bytes = new Uint8Array(await res.arrayBuffer());
+    91→    if (bytes.byteLength > 25 * 1024 * 1024) return { error: "pdf-too-large", status: 413 };
+    92→    if (!(bytes[0] === 0x25 && bytes[1] === 0x50)) return { error: "not-a-pdf", status: 415 };
+    93→    return { bytes, name: "paper.pdf", url: body.url };
+    94→  }
+    95→  return { error: "url or file required", status: 400 };
+    96→}
+    97→
+    98→/** the python that has pdf2docx installed — the sandbox venv. The Next
+    99→ * server's PATH may NOT include ~/.venv/bin (spawn would then fall back
+   100→ * to /usr/bin/python3, which lacks the module), so resolve it explicitly:
+   101→ * the venv first, then whatever `python3` is on PATH as a fallback. */
+   102→function resolvePython(): string {
+   103→  const candidates = [
+   104→    "/home/z/.venv/bin/python3",
+   105→    "/home/z/.venv/bin/python",
+   106→    "/usr/local/bin/python3",
+   107→  ];
+   108→  const fsSync = require("fs") as typeof import("fs");
+   109→  for (const c of candidates) {
+   110→    try {
+   111→      if (fsSync.existsSync(c)) return c;
+   112→    } catch {
+   113→      /* keep looking */
+   114→    }
+   115→  }
+   116→  return "python3";
+   117→}
+   118→
+   119→/** run the pdf→docx python conversion; resolves with the .docx bytes */
+   120→function pdfToDocx(pdfPath: string, docxPath: string): Promise<void> {
+   121→  return new Promise((resolve, reject) => {
+   122→    const script = path.join(process.cwd(), "scripts", "pdf2docx_convert.py");
+   123→    const py = spawn(resolvePython(), ["-I", script, pdfPath, docxPath], {
+   124→      stdio: ["ignore", "ignore", "pipe"],
+   125→    });
+   126→    let err = "";
+   127→    py.stderr?.on("data", (d) => {
+   128→      /* keep the tail only — pdf2docx is chatty on stderr */
+   129→      err = (err + d.toString()).slice(-600);
+   130→    });
+   131→    py.on("error", (e) => reject(new Error(`spawn-failed: ${e.message}`)));
+   132→    py.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`convert-failed: ${err.slice(-300)}`))));
+   133→  });
+   134→}
+   135→
+   136→/** mammoth docx → HTML with figures as inline base64 images */
+   137→async function docxToHtml(docxBytes: Buffer): Promise<string> {
+   138→  const { value: html } = await mammoth.convertToHtml(
+   139→    { buffer: docxBytes },
+   140→    {
+   141→      convertImage: mammoth.images.imgElement(async (img) => {
+   142→        const base64 = await img.readAsBase64String();
+   143→        return { src: `data:${img.contentType};base64,${base64}` };
+   144→      }),
+   145→      styleMap: [
+   146→        "p[style-name='Title'] => h1:fresh",
+   147→        "p[style-name='Heading 1'] => h1:fresh",
+   148→        "p[style-name='Heading 2'] => h2:fresh",
+   149→        "p[style-name='Heading 3'] => h3:fresh",
+   150→      ],
+   151→    }
+   152→  );
+   153→  return promoteHeadings(tagImageSizes(sanitizePdf2DocxHtml(html)));
+   154→}
+   155→
+   156→/** read a base64 data-URL image's natural dimensions (PNG IHDR / JPEG SOF) */
+   157→function imageSize(dataUrl: string): { w: number; h: number } | null {
+   158→  const m = dataUrl.match(/^data:image\/(png|jpeg);base64,(.*)$/s);
+   159→  if (!m) return null;
+   160→  try {
+   161→    const raw = Buffer.from(m[2], "base64");
+   162→    if (m[1] === "png" && raw.length > 24 && raw[12] === 0x49) {
+   163→      return { w: raw.readUInt32BE(16), h: raw.readUInt32BE(20) };
+   164→    }
+   165→    if (m[1] === "jpeg") {
+   166→      let o = 2;
+   167→      while (o + 9 < raw.length) {
+   168→        if (raw[o] !== 0xff) {
+   169→          o++;
+   170→          continue;
+   171→        }
+   172→        const marker = raw[o + 1];
+   173→        if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+   174→          o += 2; /* standalone markers carry no length */
+   175→          continue;
+   176→        }
+   177→        const len = raw.readUInt16BE(o + 2);
+   178→        if (len < 2) break; /* corrupt — bail out */
+   179→        if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+   180→          return { h: raw.readUInt16BE(o + 5), w: raw.readUInt16BE(o + 7) };
+   181→        }
+   182→        o += 2 + len;
+   183→      }
+   184→    }
+   185→  } catch {
+   186→    /* unreadable → treat as unknown */
+   187→  }
+   188→  return null;
+   189→}
+   190→
+   191→/**
+   192→ * mammoth emits every image as a bare <img> with no size info — a tiny
+   193→ * journal logo (152×56) then stretches to 100% width like a full figure
+   194→ * and wrecks the text flow. Tag each img with its natural size class so
+   195→ * CSS can render small glyphs inline and cap real figures at a sane width.
+   196→ */
+   197→function tagImageSizes(html: string): string {
+   198→  return html.replace(/<img src="(data:image\/[^"]+)"[^>]*>/g, (full, src) => {
+   199→    const size = imageSize(src);
+   200→    if (!size) return full;
+   201→    const cls = size.h <= 120 || size.w <= 200 ? "doc-img-small" : "doc-img-fig";
+   202→    const cap = size.h > 120 && size.w > 200 && size.w < 700 ? ` style="max-width:${size.w}px"` : "";
+   203→    return full.replace("<img ", `<img class="${cls}"${cap} `);
+   204→  });
+   205→}
+   206→
+   207→/**
+   208→ * pdf2docx reproduces the PDF's visual layout with invisible 1-column /
+   209→ * borderless tables — page furniture, side-by-side column fragments, each
+   210→ * line its own cell. Those render as a wall of meaningless "randomly
+   211→ * formed" tables in the editable doc. This pass:
+   212→ *   1. melts single-row/column tables of <p> cells back into paragraphs,
+   213→ *   2. drops empty cells and pure page-number/running-header cells,
+   214→ *   3. keeps REAL data tables (multi-row × multi-column with short,
+   215→ *      non-sentence cell text — those are actual tabular results).
+   216→ * It works on the flat mammoth HTML string (no DOM on the server).
+   217→ */
+   218→function sanitizePdf2DocxHtml(html: string): string {
+   219→  /* collect every <table>…</table> (non-nested in mammoth output) */
+   220→  const tables = [...html.matchAll(/<table>[\s\S]*?<\/table>/g)];
+   221→  if (!tables.length) return html;
+   222→
+   223→  const cellText = (c: string) => c.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+   224→  const isJunkCell = (t: string) =>
+   225→    !t || /* empty */
+   226→    /^[\d\s.\-–—,]+$/.test(t) || /* bare numbers: page numbers, years in headers */
+   227→    t.length <= 3 || /* folios, stray glyphs */
+   228→    /^(page\s*)?\d+(\s*(of|\/)\s*\d+)?$/i.test(t); /* "Page 3", "3/14" */
+   229→
+   230→  let out = html;
+   231→  for (const t of tables.reverse()) {
+   232→    const raw = t[0];
+   233→    const rows = [...raw.matchAll(/<tr>[\s\S]*?<\/tr>/g)].map((r) =>
+   234→      [...r[0].matchAll(/<t[dh]>[\s\S]*?<\/t[dh]>/g)].map((c) => c[0])
+   235→    );
+   236→    if (!rows.length) continue;
+   237→    const cols = Math.max(...rows.map((r) => r.length));
+   238→
+   239→    /* REAL table: 3+ rows AND 2+ cols AND cells are short non-sentences AND
+   240→       no math-fragment soup (density of math glyphs/brackets per char) */
+   241→    const cellsText = rows.flat().map(cellText).filter(Boolean);
+   242→    const avgLen = cellsText.length
+   243→      ? cellsText.reduce((s, x) => s + x.length, 0) / cellsText.length
+   244→      : 0;
+   245→    const mathGlyphDensity =
+   246→      cellsText.reduce((s, x) => s + (x.match(/[∆Ωψϕλκρ≥∈∑√×±]/g) ?? []).length, 0) /
+   247→      Math.max(1, cellsText.join("").length);
+   248→    const wordlike = cellsText.filter((x) => /^[A-Za-z][A-Za-z\s\d.,%()-]*$/.test(x) && x.length > 3);
+   249→    const looksReal =
+   250→      rows.length >= 3 &&
+   251→      cols >= 2 &&
+   252→      cellsText.length >= 6 &&
+   253→      avgLen < 60 &&
+   254→      mathGlyphDensity < 0.02 &&
+   255→      wordlike.length >= 4;
+   256→
+   257→    if (looksReal) continue; /* keep genuine data tables */
+   258→
+   259→    /* junk layout table → melt into paragraphs (skip junk cells) */
+   260→    const paras: string[] = [];
+   261→    for (const row of rows) {
+   262→      for (const cell of row) {
+   263→        const txt = cellText(cell);
+   264→        if (isJunkCell(txt)) continue;
+   265→        paras.push(`<p>${txt}</p>`);
+   266→      }
+   267→    }
+   268→    /* nothing survived → drop the table entirely */
+   269→    out = out.replace(raw, paras.join(""));
+   270→  }
+   271→  return out;
+   272→}
+   273→
+   274→/**
+   275→ * pdf2docx + mammoth produce NO headings (pdfs carry no paragraph styles),
+   276→ * so section titles arrive as <p><strong>Short Title</strong></p>. Promote
+   277→ * those to real h1/h2/h3 so the doc gets a navigable structure and the
+   278→ * per-section AI summarize buttons have something to attach to:
+   279→ *   - <p> entirely bold, ≤ 90 chars, no trailing period, ≥ 2 letters
+   280→ *     → h2 when it matches section numbering (1., 1.2, I., A.), else h3.
+   281→ * The FIRST promoted paragraph (paper title, at the top) becomes h1.
+   282→ */
+   283→function promoteHeadings(html: string): string {
+   284→  const paras = [...html.matchAll(/<p>(<strong>[\s\S]*?<\/strong>)<\/p>/g)];
+   285→  const total = paras.length;
+   286→  let promoted = 0;
+   287→  let out = html;
+   288→  for (let i = total - 1; i >= 0; i--) {
+   289→    const m = paras[i];
+   290→    const txt = m[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+   291→    if (!txt || txt.length > 90 || txt.length < 4 || /[.]$/.test(txt)) continue;
+   292→    if (!/[A-Za-z]{2}/.test(txt)) continue; /* math/number soup */
+   293→    if (/^[[({]/.test(txt)) continue; /* citation/bracket fragments */
+   294→    const words = txt.split(/\s+/).filter((w) => /^[A-Za-z][A-Za-z'-]*$/.test(w));
+   295→    const numbered = /^(\d+(\.\d+)*|[IVXLC]+\.|[A-Z]\.?\d*)\s+\S/.test(txt);
+   296→    /* h3 must look like a title: ≥ 2 real words (or 1 + numbering), and
+   297→       not ALL-CAPS author-name soup / lone symbols like "pq-OWF" */
+   298→    const wordy = words.length >= 2 || (numbered && words.length >= 1);
+   299→    if (!wordy) continue;
+   300→    const tag = i === 0 ? "h1" : numbered ? "h2" : "h3";
+   301→    out = out.replace(m[0], `<${tag}>${txt}</${tag}>`);
+   302→    promoted++;
+   303→  }
+   304→  return out;
+   305→}
+   306→
+   307→/* ------------- pipeline A: Europe PMC JATS XML → editable HTML ------------- */
+   308→
+   309→/**
+   310→ * Convert a JATS full-text XML article (Europe PMC) into clean, editable
+   311→ * HTML. Structure comes from the real article XML — title, authors,
+   312→ * sections, paragraphs, tables, figure captions — and each <fig> graphic
+   313→ * is inlined as a base64 image fetched from the Europe PMC image service.
+   314→ */
+   315→async function jatsToHtml(xml: string, pmcId: string): Promise<{ html: string; figures: number; tables: number }> {
+   316→  const decode = (s: string) =>
+   317→    s
+   318→      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+   319→      .replace(/&lt;/g, "<")
+   320→      .replace(/&gt;/g, ">")
+   321→      .replace(/&amp;/g, "&")
+   322→      .replace(/&quot;/g, '"')
+   323→      .replace(/&#39;|&apos;/g, "'");
+   324→
+   325→  /* strip the DOCTYPE (has external entity refs) */
+   326→  xml = xml.replace(/<!DOCTYPE[\s\S]*?>/g, "");
+   327→
+   328→  const pick = (re: RegExp) => xml.match(re)?.[1] ?? "";
+   329→  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+   330→
+   331→  const parts: string[] = [];
+   332→
+   333→  /* title + authors */
+   334→  const title = decode(pick(/<article-title[^>]*>([\s\S]*?)<\/article-title>/).replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+   335→  if (title) parts.push(`<h1>${esc(title)}</h1>`);
+   336→  const authors = [...xml.matchAll(/<name>[^<]*<surname>([^<]+)<\/surname>[^<]*<given-names>([^<]+)<\/given-names>/g)]
+   337→    .map((m) => `${m[2]} ${m[1]}`)
+   338→    .slice(0, 8);
+   339→  if (authors.length) parts.push(`<p><i>${esc(authors.join(", "))}</i></p>`);
+   340→
+   341→  /* abstract */
+   342→  const abstractMatch = xml.match(/<abstract[^>]*>([\s\S]*?)<\/abstract>/);
+   343→  if (abstractMatch) {
+   344→    const absText = decode(abstractMatch[1].replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+   345→    if (absText) parts.push(`<h2>Abstract</h2><p>${esc(absText)}</p>`);
+   346→  }
+   347→
+   348→  /* body sections: walk <sec> tree */
+   349→  const bodyMatch = xml.match(/<body>([\s\S]*?)<\/body>/);
+   350→  if (bodyMatch) {
+   351→    parts.push(...jatsSections(bodyMatch[1]));
+   352→  }
+   353→
+   354→  /* figures: <fig> with <graphic xlink:href="…"/> → EPMC image */
+   355→  let figures = 0;
+   356→  const figRe = /<fig[^>]*id="([^"]*)"[^>]*>([\s\S]*?)<\/fig>/g;
+   357→  let figMatch: RegExpExecArray | null;
+   358→  const figHtmls: string[] = [];
+   359→  while ((figMatch = figRe.exec(xml))) {
+   360→    const [, figId, figBody] = figMatch;
+   361→    const href = figBody.match(/xlink:href="([^"]+)"/)?.[1] ?? "";
+   362→    const caption = decode((figBody.match(/<caption>([\s\S]*?)<\/caption>/)?.[1] ?? "").replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+   363→    if (!href) continue;
+   364→    /* figure bytes via the Europe PMC file repo (no bot-check).
+   365→     * fileName must match the graphic's xlink:href exactly. */
+   366→    try {
+   367→      const ext = href.split(".").pop()?.toLowerCase() ?? "jpg";
+   368→      const mime = ext === "png" ? "image/png" : ext === "gif" ? "image/gif" : "image/jpeg";
+   369→      const imgUrl =
+   370→        `https://europepmc.org/api/fulltextRepo?pprId=${pmcId}&type=FILE&fileName=${encodeURIComponent(href)}` +
+   371→        `&mimeType=${encodeURIComponent(mime)}`;
+   372→      const res = await fetch(imgUrl, { signal: AbortSignal.timeout(15000) });
+   373→      if (res.ok) {
+   374→        const buf = Buffer.from(await res.arrayBuffer());
+   375→        if (buf.byteLength > 500) {
+   376→          figures++;
+   377→          figHtmls.push(
+   378→            `<figure id="${esc(figId)}"><img src="data:${mime};base64,${buf.toString("base64")}" alt="${esc(caption.slice(0, 120))}" />` +
+   379→              (caption ? `<figcaption><b>Figure ${figures}.</b> ${esc(caption.slice(0, 600))}</figcaption>` : "") +
+   380→              `</figure>`
+   381→          );
+   382→        }
+   383→      }
+   384→    } catch {
+   385→      /* figure fetch is best-effort */
+   386→    }
+   387→  }
+   388→
+   389→  /* tables (real HTML tables preserved from JATS) */
+   390→  let tables = 0;
+   391→  const tableRe = /<table-wrap[^>]*>([\s\S]*?)<\/table-wrap>/g;
+   392→  let tableMatch: RegExpExecArray | null;
+   393→  const tableHtmls: string[] = [];
+   394→  while ((tableMatch = tableRe.exec(xml))) {
+   395→    const inner = tableMatch[1];
+   396→    const caption = decode((inner.match(/<caption>([\s\S]*?)<\/caption>/)?.[1] ?? "").replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+   397→    /* keep the real <table> markup — JATS tables are close to HTML */
+   398→    const rawTable = inner.match(/<table[\s\S]*?<\/table>/)?.[0] ?? "";
+   399→    if (!rawTable) continue;
+   400→    tables++;
+   401→    tableHtmls.push(
+   402→      `<div class="table-wrap">${caption ? `<p><b>Table ${tables}.</b> ${esc(caption.slice(0, 400))}</p>` : ""}${rawTable}</div>`
+   403→    );
+   404→  }
+   405→
+   406→  /* splice figures + tables after their mentions is complex server-side;
+   407→     simpler + still faithful: append all figures after the body, tables too */
+   408→  parts.push(...figHtmls, ...tableHtmls);
+   409→
+   410→  const html = parts.join("\n");
+   411→  return { html, figures, tables };
+   412→}
+   413→
+   414→/** recursive section walker for JATS body: h2/h3 + paragraphs */
+   415→function jatsSections(bodyXml: string): string[] {
+   416→  const decode = (s: string) =>
+   417→    s
+   418→      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+   419→      .replace(/&lt;/g, "<")
+   420→      .replace(/&gt;/g, ">")
+   421→      .replace(/&amp;/g, "&")
+   422→      .replace(/&quot;/g, '"')
+   423→      .replace(/&#39;|&apos;/g, "'");
+   424→  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+   425→
+   426→  /* convert ONE JATS paragraph → clean HTML, keeping safe inline markup.
+   427→     Inline tags are mapped BEFORE stripping (so open/close is knowable). */
+   428→  const paraToHtml = (pXml: string): string => {
+   429→    let s = decode(pXml);
+   430→    /* map allowed inline tags to rare placeholder sentinels */
+   431→    s = s
+   432→      .replace(/<italic>/g, "\u0001").replace(/<\/italic>/g, "\u0002")
+   433→      .replace(/<bold>/g, "\u0003").replace(/<\/bold>/g, "\u0004")
+   434→      .replace(/<sub>/g, "\u0005").replace(/<\/sub>/g, "\u0006")
+   435→      .replace(/<sup>/g, "\u0007").replace(/<\/sup>/g, "\u0008")
+   436→      /* list items → keep as separators */
+   437→      .replace(/<list-item>/g, "\u000B• ").replace(/<\/list-item>/g, "\u000C")
+   438→      .replace(/<\/?[^>]+>/g, "") /* strip every other tag */
+   439→      .replace(/\u0001/g, "<i>").replace(/\u0002/g, "</i>")
+   440→      .replace(/\u0003/g, "<b>").replace(/\u0004/g, "</b>")
+   441→      .replace(/\u0005/g, "<sub>").replace(/\u0006/g, "</sub>")
+   442→      .replace(/\u0007/g, "<sup>").replace(/\u0008/g, "</sup>")
+   443→      .replace(/\u000B/g, "").replace(/\u000C/g, "<br/>")
+   444→      .replace(/[ \t]+/g, " ")
+   445→      .trim();
+   446→    /* escape what's left, then restore the tags we allowed */
+   447→    return esc(s).replace(/&lt;(\/?)(i|b|sub|sup)&gt;/g, "<$1$2>").replace(/&lt;br\/&gt;/g, "<br/>");
+   448→  };
+   449→
+   450→  const out: string[] = [];
+   451→
+   452→  /* stack-parse <sec> blocks at any depth (regex can't handle nesting) */
+   453→  const secOpen = /<sec[^>]*>/g;
+   454→  const tokens: { type: "open" | "close"; index: number }[] = [];
+   455→  let t: RegExpExecArray | null;
+   456→  while ((t = secOpen.exec(bodyXml))) tokens.push({ type: "open", index: t.index });
+   457→  const secClose = /<\/sec>/g;
+   458→  while ((t = secClose.exec(bodyXml))) tokens.push({ type: "close", index: t.index + 6 });
+   459→  tokens.sort((a, b) => a.index - b.index);
+   460→
+   461→  /* find TOP-LEVEL sec spans (depth returns to 0) */
+   462→  const spans: [number, number][] = [];
+   463→  let depth = 0;
+   464→  let start = -1;
+   465→  for (const tok of tokens) {
+   466→    if (tok.type === "open") {
+   467→      if (depth === 0) start = tok.index;
+   468→      depth++;
+   469→    } else {
+   470→      depth--;
+   471→      if (depth === 0 && start >= 0) spans.push([start, tok.index]);
+   472→    }
+   473→  }
+   474→
+   475→  const renderSec = (secXml: string, level: number) => {
+   476→    const titleMatch = secXml.match(/<title>([\s\S]*?)<\/title>/);
+   477→    const title = titleMatch ? decode(titleMatch[1]).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() : "";
+   478→    if (title) out.push(`<h${level}>${esc(title)}</h${level}>`);
+   479→
+   480→    /* strip this section's OWN outer <sec…>…</sec> wrapper, then find
+   481→       nested sec spans in the INNER content (avoids self-recursion) */
+   482→    const inner = secXml.replace(/^<sec[^>]*>/, "").replace(/<\/sec>$/, "");
+   483→    const nestedSpans: [number, number][] = [];
+   484→    let d = 0;
+   485→    let s0 = -1;
+   486→    const openRe = /<sec[^>]*>|<\/sec>/g;
+   487→    let m: RegExpExecArray | null;
+   488→    while ((m = openRe.exec(inner))) {
+   489→      if (m[0] === "</sec>") {
+   490→        d--;
+   491→        if (d === 0 && s0 >= 0) nestedSpans.push([s0, m.index + 6]);
+   492→      } else {
+   493→        if (d === 0) s0 = m.index;
+   494→        d++;
+   495→      }
+   496→    }
+   497→
+   498→    /* paragraphs OUTSIDE nested sec spans */
+   499→    let cursor = 0;
+   500→    for (const [ns, ne] of nestedSpans) {
+   501→      const between = inner.slice(cursor, ns);
+   502→      for (const p of between.match(/<p[ >][\s\S]*?<\/p>/g) ?? []) {
+   503→        const html = paraToHtml(p);
+   504→        if (html.length > 1) out.push(`<p>${html}</p>`);
+   505→      }
+   506→      cursor = ne;
+   507→    }
+   508→    for (const p of inner.slice(cursor).match(/<p[ >][\s\S]*?<\/p>/g) ?? []) {
+   509→      const html = paraToHtml(p);
+   510→      if (html.length > 1) out.push(`<p>${html}</p>`);
+   511→    }
+   512→
+   513→    /* recurse into nested sections (spans are INNER offsets) */
+   514→    for (const [ns, ne] of nestedSpans) {
+   515→      renderSec(inner.slice(ns, ne), Math.min(level + 1, 4));
+   516→    }
+   517→  };
+   518→
+   519→  if (spans.length === 0) {
+   520→    /* no sections — plain paragraphs */
+   521→    for (const p of bodyXml.match(/<p[ >][\s\S]*?<\/p>/g) ?? []) {
+   522→      const html = paraToHtml(p);
+   523→      if (html.length > 1) out.push(`<p>${html}</p>`);
+   524→    }
+   525→  } else {
+   526→    for (const [s, e] of spans) renderSec(bodyXml.slice(s, e), 2);
+   527→  }
+   528→  return out;
+   529→}
+   530→
+   531→/* --------- pipeline A2: PubMed abstract fallback (always works) ---------- */
+   532→
+   533→/**
+   534→ * When the full-text XML is unavailable, build a partial editable document
+   535→ * from the article's PubMed/EPMC record: title, authors, journal, abstract.
+   536→ * Uses the EPMC SEARCH api (a different, more reliable endpoint than
+   537→ * fullTextXML) — never dead-fails a PubMed paper.
+   538→ */
+   539→async function fetchPmcAbstract(pmcId: string, pmid: string | null): Promise<{ html: string; words: number } | null> {
+   540→  try {
+   541→    const term = pmid ? `EXT_ID:${pmid}` : `PMCID:${pmcId}`;
+   542→    const url = `https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=${encodeURIComponent(term)}&format=json&resultType=core`;
+   543→    const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
+   544→    if (!res.ok) return null;
+   545→    const j = (await res.json()) as {
+   546→      resultList?: {
+   547→        result?: {
+   548→          title?: string;
+   549→          authorString?: string;
+   550→          journalTitle?: string;
+   551→          pubYear?: string;
+   552→          abstractText?: string;
+   553→        }[];
+   554→      };
+   555→    };
+   556→    const r = j.resultList?.result?.[0];
+   557→    if (!r?.title) return null;
+   558→    const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+   559→    const abstract = (r.abstractText ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+   560→    const parts = [
+   561→      `<h1>${esc(r.title)}</h1>`,
+   562→      r.authorString ? `<p><i>${esc(r.authorString)}</i></p>` : "",
+   563→      r.journalTitle ? `<p>${esc(r.journalTitle)}${r.pubYear ? `, ${esc(r.pubYear)}` : ""}</p>` : "",
+   564→      abstract ? "<h2>Abstract</h2>" : "",
+   565→      abstract ? `<p>${esc(abstract)}</p>` : "",
+   566→      '<p><i>Full text was unavailable from the source at conversion time — this is the complete abstract. Press “Retry conversion” to try for the full document again.</i></p>',
+   567→    ].filter(Boolean);
+   568→    const html = parts.join("\n");
+   569→    return { html, words: html.replace(/<[^>]+>/g, " ").split(/\s+/).filter(Boolean).length };
+   570→  } catch {
+   571→    return null;
+   572→  }
+   573→}
+   574→
+   575→/* ------------------------------- handler ---------------------------------- */
+   576→
+   577→export async function POST(req: NextRequest) {
+   578→  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "epi-pdf-"));
+   579→  try {
+   580→    /* sniff a JSON { url } body BEFORE consuming it — PMC articles go down
+   581→     * the JATS pipeline first (their pdf URLs are bot-checked and would
+   582→     * never return real PDF bytes from this server) */
+   583→    let bodyUrl: string | undefined;
+   584→    const ctype = req.headers.get("content-type") ?? "";
+   585→    if (ctype.includes("application/json")) {
+   586→      const peek = await req.json().catch(() => ({}));
+   587→      bodyUrl = typeof (peek as { url?: string }).url === "string" ? (peek as { url: string }).url : undefined;
+   588→      /* re-wrap the parsed body so fetchPdfBytes can read it again */
+   589→      const rewrapped = new NextRequest("http://local/annotate/convert", {
+   590→        method: "POST",
+   591→        headers: { "Content-Type": "application/json" },
+   592→        body: JSON.stringify(peek),
+   593→      });
+   594→      return await handleConvert(rewrapped, tmpDir, bodyUrl);
+   595→    }
+   596→    return await handleConvert(req, tmpDir, undefined);
+   597→  } catch (e) {
+   598→    const msg = e instanceof Error ? e.message : "conversion failed";
+   599→    return NextResponse.json(
+   600→      { error: msg.includes("pdf-fetch") ? "pdf-fetch-failed" : "conversion-failed", detail: msg.slice(0, 200) },
+   601→      { status: 500 }
+   602→    );
+   603→  } finally {
+   604→    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+   605→  }
+   606→}
+   607→
+   608→async function handleConvert(req: NextRequest, tmpDir: string, bodyUrl: string | undefined) {
+   609→  /* ---- pipeline A: PMC articles → Europe PMC JATS XML ----
+   610→   * pmc.ncbi.nlm.nih.gov pdf URLs are bot-checked from this server, but
+   611→   * Europe PMC serves the same article as structured JATS XML + images
+   612→   * with no checks. Use it whenever the URL points at a PMC article. */
+   613→  const pmcId = bodyUrl?.match(/PMC\d+/i)?.[0]?.toUpperCase();
+   614→  if (pmcId) {
+   615→    /* EPMC can stall mid-stream from this network — try twice with a
+   616→     * moderate timeout; only accept a COMPLETE article (</article>) */
+   617→    for (let attempt = 0; attempt < 2; attempt++) {
+   618→      try {
+   619→        const xmlRes = await fetch(
+   620→          `https://www.ebi.ac.uk/europepmc/webservices/rest/${pmcId}/fullTextXML`,
+   621→          { signal: AbortSignal.timeout(25000) }
+   622→        );
+   623→        if (xmlRes.ok) {
+   624→          const xml = await xmlRes.text();
+   625→          const complete = xml.trim().endsWith("</article>");
+   626→          if ((complete || xml.includes("<body>")) && xml.length > 3000) {
+   627→            let html = "";
+   628→            let figures = 0;
+   629→            let tables = 0;
+   630→            try {
+   631→              ({ html, figures, tables } = await jatsToHtml(xml, pmcId));
+   632→            } catch {
+   633→              /* parse failure → retry / fall through */
+   634→            }
+   635→            if (html.length > 800) {
+   636→              return NextResponse.json({
+   637→                html,
+   638→                figures,
+   639→                tables,
+   640→                words: html.replace(/<[^>]+>/g, " ").split(/\s+/).filter(Boolean).length,
+   641→                pipeline: "europepmc-jats",
+   642→              });
+   643→            }
+   644→          }
+   645→        }
+   646→      } catch {
+   647→        /* retry, then fall through */
+   648→      }
+   649→    }
+   650→    /* EPMC failed (rate-limited/stalled) → build a partial editable doc
+   651→     * from the PubMed record via eutils (title, authors, journal,
+   652→     * abstract). Always succeeds, never a dead "conversion failed". */
+   653→    const pmid = bodyUrl?.match(/(?:pubmed\/)(\d{6,9})/)?.[1] ?? null;
+   654→    const pmcSummary = await fetchPmcAbstract(pmcId, pmid);
+   655→    if (pmcSummary) {
+   656→      return NextResponse.json({
+   657→        html: pmcSummary.html,
+   658→        figures: 0,
+   659→        tables: 0,
+   660→        words: pmcSummary.words,
+   661→        pipeline: "pubmed-abstract",
+   662→      });
+   663→    }
+   664→  }
+   665→
+   666→  try {
+   667→    const input = await fetchPdfBytes(req);
+   668→    if ("error" in input) return NextResponse.json({ error: input.error }, { status: input.status });
+   669→
+   670→    /* ---- pipeline B: true PDF → pdf2docx → mammoth ---- */
+   671→    const pdfPath = path.join(tmpDir, "in.pdf");
+   672→    const docxPath = path.join(tmpDir, "out.docx");
+   673→    await fs.writeFile(pdfPath, input.bytes);
+   674→
+   675→    /* 1. PDF → DOCX with layout + figures (pdf2docx) */
+   676→    await pdfToDocx(pdfPath, docxPath);
+   677→    const docxBytes = await fs.readFile(docxPath);
+   678→    if (docxBytes.byteLength < 2000) throw new Error("empty-docx");
+   679→
+   680→    /* 2. DOCX → editable HTML with inline base64 figures (mammoth) */
+   681→    const html = await docxToHtml(docxBytes);
+   682→    if (!html || html.length < 200) throw new Error("empty-html");
+   683→
+   684→    return NextResponse.json({
+   685→      html,
+   686→      figures: (html.match(/<img/g) ?? []).length,
+   687→      tables: (html.match(/<table/g) ?? []).length,
+   688→      words: html.replace(/<[^>]+>/g, " ").split(/\s+/).filter(Boolean).length,
+   689→      docxBase64: docxBytes.toString("base64"),
+   690→    });
+   691→  } catch (e) {
+   692→    const msg = e instanceof Error ? e.message : "conversion failed";
+   693→    return NextResponse.json(
+   694→      { error: msg.includes("pdf-fetch") ? "pdf-fetch-failed" : "conversion-failed", detail: msg.slice(0, 200) },
+   695→      { status: 500 }
+   696→    );
+   697→  }
+   698→}
+   699→

@@ -1,0 +1,28 @@
+{
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "index": 0,
+      "message": {
+        "content": "1. **Mind Map:** Yes, the colored circular nodes are clearly visible and well-distributed within the main area.\n2. **Sidebar & Icon:** The sidebar is hidden, and a hamburger menu icon is present in the top-left corner.\n3. **Overlapping/Cut-offs:** No, all content fits within the screen without any overlapping or cut-off elements.",
+        "role": "assistant"
+      }
+    }
+  ],
+  "created": 1793121433,
+  "id": "202610280117104e949f6bd7b646aa",
+  "model": "glm-5v-turbo",
+  "object": "chat.completion",
+  "request_id": "202610280117104e949f6bd7b646aa",
+  "usage": {
+    "completion_tokens": 75,
+    "completion_tokens_details": {
+      "reasoning_tokens": 0
+    },
+    "prompt_tokens": 463,
+    "prompt_tokens_details": {
+      "cached_tokens": 2
+    },
+    "total_tokens": 538
+  }
+}

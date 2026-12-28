@@ -1,0 +1,780 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+:root {
+  --radius: 0.625rem;
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.145 0 0);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.145 0 0);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.145 0 0);
+  --primary: oklch(0.205 0 0);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.97 0 0);
+  --secondary-foreground: oklch(0.205 0 0);
+  --muted: oklch(0.97 0 0);
+  --muted-foreground: oklch(0.556 0 0);
+  --accent: oklch(0.97 0 0);
+  --accent-foreground: oklch(0.205 0 0);
+  --destructive: oklch(0.577 0.245 27.325);
+  --border: oklch(0.922 0 0);
+  --input: oklch(0.922 0 0);
+  --ring: oklch(0.708 0 0);
+  --chart-1: oklch(0.646 0.222 41.116);
+  --chart-2: oklch(0.6 0.118 184.704);
+  --chart-3: oklch(0.398 0.07 227.392);
+  --chart-4: oklch(0.828 0.189 84.429);
+  --chart-5: oklch(0.769 0.188 70.08);
+  --sidebar: oklch(0.985 0 0);
+  --sidebar-foreground: oklch(0.145 0 0);
+  --sidebar-primary: oklch(0.205 0 0);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-accent: oklch(0.97 0 0);
+  --sidebar-accent-foreground: oklch(0.205 0 0);
+  --sidebar-border: oklch(0.922 0 0);
+  --sidebar-ring: oklch(0.708 0 0);
+}
+
+.dark {
+  --background: oklch(0.145 0 0);
+  --foreground: oklch(0.985 0 0);
+  --card: oklch(0.205 0 0);
+  --card-foreground: oklch(0.985 0 0);
+  --popover: oklch(0.205 0 0);
+  --popover-foreground: oklch(0.985 0 0);
+  --primary: oklch(0.922 0 0);
+  --primary-foreground: oklch(0.205 0 0);
+  --secondary: oklch(0.269 0 0);
+  --secondary-foreground: oklch(0.985 0 0);
+  --muted: oklch(0.269 0 0);
+  --muted-foreground: oklch(0.708 0 0);
+  --accent: oklch(0.269 0 0);
+  --accent-foreground: oklch(0.985 0 0);
+  --destructive: oklch(0.704 0.191 22.216);
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(1 0 0 / 15%);
+  --ring: oklch(0.556 0 0);
+  --chart-1: oklch(0.488 0.243 264.376);
+  --chart-2: oklch(0.696 0.17 162.48);
+  --chart-3: oklch(0.769 0.188 70.08);
+  --chart-4: oklch(0.627 0.265 303.9);
+  --chart-5: oklch(0.645 0.246 16.439);
+  --sidebar: oklch(0.205 0 0);
+  --sidebar-foreground: oklch(0.985 0 0);
+  --sidebar-primary: oklch(0.488 0.243 264.376);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-accent: oklch(0.269 0 0);
+  --sidebar-accent-foreground: oklch(0.985 0 0);
+  --sidebar-border: oklch(1 0 0 / 10%);
+  --sidebar-ring: oklch(0.556 0 0);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+}
+
+/* ================= epigen46 v3 custom styles ================= */
+
+:root {
+  --epi-blue: #2563eb;
+  --epi-blue-dark: #1d4ed8;
+  --epi-orange: #f59e0b;
+  --epi-amber-dark: #d97706;
+}
+
+.font-serif-epi {
+  font-family: Georgia, "Times New Roman", "Playfair Display", ui-serif, serif;
+}
+
+.font-sans-epi {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter,
+    "Helvetica Neue", Arial, sans-serif;
+}
+
+/* Thin custom scrollbars */
+.epi-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.epi-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.epi-scroll::-webkit-scrollbar-thumb {
+  background: #d1d5db;
+  border-radius: 3px;
+}
+.epi-scroll::-webkit-scrollbar-thumb:hover {
+  background: #9ca3af;
+}
+
+/* Mind map canvas */
+.mindmap-canvas {
+  touch-action: none;
+  cursor: grab;
+}
+.mindmap-canvas:active {
+  cursor: grabbing;
+}
+.mindmap-node {
+  cursor: pointer;
+  transition: filter 0.15s ease;
+}
+.mindmap-node:hover {
+  filter: brightness(0.97) drop-shadow(0 2px 4px rgba(0, 0, 0, 0.12));
+}
+
+@keyframes epi-pulse-dot {
+  0%, 100% { opacity: 0.25; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+.epi-dot {
+  animation: epi-pulse-dot 1.2s ease-in-out infinite;
+}
+
+@keyframes epi-fade-up {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.epi-fade-up {
+  animation: epi-fade-up 0.35s ease both;
+}
+
+@keyframes epi-dash {
+  to { stroke-dashoffset: -16; }
+}
+.epi-edge-anim {
+  stroke-dasharray: 4 4;
+  animation: epi-dash 1.2s linear infinite;
+}
+
+/* ------------------------- Google-Docs-style editor ------------------------ */
+.epi-doc-editor:empty::before {
+  content: attr(data-placeholder);
+  color: #9ca3af;
+  pointer-events: none;
+}
+.epi-doc-editor h1 { font-size: 26px; font-weight: 700; margin: 1em 0 0.4em; }
+.epi-doc-editor h2 { font-size: 21px; font-weight: 700; margin: 1.1em 0 0.4em; }
+.epi-doc-editor h3 { font-size: 17px; font-weight: 700; margin: 1em 0 0.35em; }
+.epi-doc-editor p { margin: 0 0 0.85em; }
+.epi-doc-editor ul, .epi-doc-editor ol { margin: 0 0 0.9em 1.4em; }
+.epi-doc-editor ul { list-style: disc; }
+.epi-doc-editor ol { list-style: decimal; }
+.epi-doc-editor li { margin-bottom: 0.3em; }
+.epi-doc-editor blockquote {
+  border-left: 3px solid #c4b5fd;
+  margin: 1em 0;
+  padding-left: 14px;
+  color: #4b5563;
+  font-style: italic;
+}
+.epi-doc-editor pre {
+  background: #f3f4f6;
+  border-radius: 8px;
+  padding: 12px 14px;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 13px;
+  overflow-x: auto;
+}
+.epi-doc-editor a { color: #2563eb; text-decoration: underline; }
+.epi-doc-editor hr { border: none; border-top: 1px solid #e5e7eb; margin: 1.6em 0; }
+.epi-cite {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border-radius: 4px;
+  padding: 0 3px;
+  font-size: 0.88em;
+}
+
+/* ------------------------------ thinking text ------------------------------ */
+@keyframes epi-shimmer {
+  0% { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+.epi-thinking {
+  background: linear-gradient(90deg, #6b7280 25%, #111827 50%, #6b7280 75%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: epi-shimmer 2s linear infinite;
+}
+
+/* ------------------------------ pipeline canvas ---------------------------- */
+.pipeline-canvas {
+  touch-action: none;
+  background-image: radial-gradient(circle, #d1d5db 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+.pipeline-node {
+  cursor: grab;
+}
+.pipeline-node:active {
+  cursor: grabbing;
+}
+.pipeline-port:hover {
+  stroke-width: 3;
+}
+
+/* ============================ LENS THROBBER (Req 5) ======================== */
+
+@keyframes lens-rotate {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+/* the lens glass — subtle pulse + refraction ring */
+.lens-body {
+  border-radius: 9999px;
+  background:
+    radial-gradient(circle at 35% 30%, rgba(255, 255, 255, 0.95), rgba(255, 255, 255, 0.35) 40%),
+    radial-gradient(circle at 65% 70%, rgba(37, 99, 235, 0.25), rgba(6, 182, 212, 0.15) 70%);
+  border: 2.5px solid #2563EB;
+  box-shadow:
+    0 0 0 4px rgba(37, 99, 235, 0.12),
+    0 8px 24px -6px rgba(37, 99, 235, 0.5),
+    inset 0 2px 6px rgba(255, 255, 255, 0.8);
+  animation: lens-pulse 1.8s ease-in-out infinite;
+}
+@keyframes lens-pulse {
+  0%, 100% { transform: scale(1); box-shadow: 0 0 0 4px rgba(37,99,235,0.12), 0 8px 24px -6px rgba(37,99,235,0.5), inset 0 2px 6px rgba(255,255,255,0.8); }
+  50% { transform: scale(1.06); box-shadow: 0 0 0 7px rgba(37,99,235,0.16), 0 10px 30px -6px rgba(37,99,235,0.6), inset 0 2px 6px rgba(255,255,255,0.8); }
+}
+
+/* the "zoom into a publication" pop on the active chip */
+@keyframes lens-zoom-pop {
+  0% { transform: scale(0.92); }
+  55% { transform: scale(1.14); }
+  100% { transform: scale(1.1); }
+}
+.lens-zoom {
+  animation: lens-zoom-pop 0.45s cubic-bezier(0.34, 1.56, 0.64, 1) both;
+}
+
+/* publication logo flying INTO the lens glass (Req 1 v2) */
+@keyframes lens-zoom-in-kf {
+  0% { transform: scale(0.55); opacity: 0.4; }
+  60% { transform: scale(1.08); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+@keyframes lens-zoom-out-kf {
+  0% { transform: scale(1); opacity: 1; }
+  100% { transform: scale(0.6); opacity: 0.35; }
+}
+.lens-zoom-in {
+  animation: lens-zoom-in-kf 0.32s cubic-bezier(0.34, 1.4, 0.64, 1) both;
+}
+.lens-zoom-out {
+  animation: lens-zoom-out-kf 0.3s ease-in both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lens-body, .lens-zoom, .lens-zoom-in, .lens-zoom-out {
+    animation: none !important;
+  }
+}
+
+/* ============================ PREMIUM LANDING (light) ====================== */
+
+/* soft blue aurora blobs */
+@keyframes landing-blob {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
+  33% { transform: translate3d(40px, -30px, 0) scale(1.12); }
+  66% { transform: translate3d(-30px, 24px, 0) scale(0.94); }
+}
+.landing-blob {
+  animation: landing-blob 14s ease-in-out infinite;
+  will-change: transform;
+}
+
+/* dotted graph-paper grid */
+.landing-grid {
+  background-image:
+    linear-gradient(rgba(37, 99, 235, 0.05) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(37, 99, 235, 0.05) 1px, transparent 1px);
+  background-size: 44px 44px;
+  mask-image: radial-gradient(ellipse 90% 70% at 50% 25%, black 30%, transparent 75%);
+  -webkit-mask-image: radial-gradient(ellipse 90% 70% at 50% 25%, black 30%, transparent 75%);
+}
+
+/* floating animation for hero mini-cards */
+@keyframes landing-float {
+  0%, 100% { transform: translateY(0) rotate(var(--tilt, 0deg)); }
+  50% { transform: translateY(-14px) rotate(var(--tilt, 0deg)); }
+}
+.landing-float {
+  animation: landing-float 6s ease-in-out infinite;
+  will-change: transform;
+}
+
+/* source logo marquee */
+@keyframes landing-marquee {
+  from { transform: translateX(0); }
+  to { transform: translateX(-50%); }
+}
+.landing-marquee {
+  animation: landing-marquee 36s linear infinite;
+  will-change: transform;
+}
+.landing-marquee-mask {
+  mask-image: linear-gradient(90deg, transparent, black 12%, black 88%, transparent);
+  -webkit-mask-image: linear-gradient(90deg, transparent, black 12%, black 88%, transparent);
+}
+
+/* gradient text */
+.landing-gradient-text {
+  background: linear-gradient(100deg, #2563EB 0%, #0891B2 55%, #06B6D4 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* shine sweep on primary CTAs */
+@keyframes landing-shine {
+  0% { transform: translateX(-120%) skewX(-18deg); }
+  100% { transform: translateX(240%) skewX(-18deg); }
+}
+.landing-shine {
+  position: relative;
+  overflow: hidden;
+}
+.landing-shine::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 40%;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.45), transparent);
+  animation: landing-shine 3.2s ease-in-out infinite;
+}
+
+/* 3D tilt cards (driven by inline --rx/--ry from JS) */
+.landing-tilt {
+  transform: perspective(900px) rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)) translateZ(0);
+  transition: transform 0.18s ease-out;
+  transform-style: preserve-3d;
+}
+.landing-tilt-glow { transform: translateZ(30px); }
+.landing-tilt-icon { transform: translateZ(45px); }
+
+/* 3D publication carousel — the hero "lens searching" stage */
+.stage-3d {
+  perspective: 1400px;
+}
+.ring-3d {
+  transform-style: preserve-3d;
+}
+@keyframes ring-spin {
+  from { transform: rotateX(14deg) rotateZ(0deg); }
+  to { transform: rotateX(14deg) rotateZ(360deg); }
+}
+.ring-spin {
+  animation: ring-spin 30s linear infinite;
+  transform-style: preserve-3d;
+}
+/* inner counter-rotating ring — shares the keyframes, reversed + slower */
+.ring-spin-rev {
+  animation: ring-spin 44s linear infinite reverse;
+  transform-style: preserve-3d;
+}
+@keyframes card-stand {
+  from { transform: rotateX(90deg) rotateY(-16deg) translateY(90px); opacity: 0; }
+  to { transform: rotateX(0deg) rotateY(0deg) translateY(0); opacity: 1; }
+}
+.card-stand {
+  animation: card-stand 0.9s cubic-bezier(0.22, 0.88, 0.26, 0.92) both;
+}
+
+/* rise-in for sections */
+@keyframes landing-rise {
+  from { opacity: 0; transform: translateY(26px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.landing-rise {
+  animation: landing-rise 0.7s cubic-bezier(0.22, 0.88, 0.26, 0.92) both;
+}
+
+/* beacon pulse (agent avatar) */
+@keyframes landing-beacon {
+  0% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.35); }
+  70% { box-shadow: 0 0 0 16px rgba(37, 99, 235, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0); }
+}
+.landing-beacon {
+  animation: landing-beacon 2.4s ease-out infinite;
+}
+
+/* lens zoom — animation defined once above (line ~303); rings rotate
+   slowly behind the glass, the active publication zooms in and out */
+
+/* converted-paper document view (Annotate workspace) — the HTML produced by
+   PDF→docx→mammoth. Styled to read like the original paper while staying
+   selectable, highlightable and editable. */
+.paper-doc {
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 14.5px;
+  line-height: 1.85;
+  color: #1f2937;
+}
+.paper-doc h1 {
+  font-size: 21px;
+  font-weight: 700;
+  margin: 1.4em 0 0.6em;
+  line-height: 1.3;
+}
+.paper-doc h2 {
+  font-size: 17.5px;
+  font-weight: 700;
+  margin: 1.3em 0 0.5em;
+}
+.paper-doc h3 {
+  font-size: 15.5px;
+  font-weight: 700;
+  margin: 1.1em 0 0.4em;
+}
+.paper-doc p {
+  margin: 0.65em 0;
+  text-align: justify;
+  hyphens: auto;
+}
+.paper-doc img {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 1em auto;
+  border-radius: 6px;
+  border: 1px solid #e5e7eb;
+  background: white;
+}
+/* small inline images (journal logos, glyphs ≤120px tall) — keep them
+   inline with the text instead of stretching them to full width */
+.paper-doc img.doc-img-small {
+  display: inline-block;
+  max-width: 200px;
+  vertical-align: middle;
+  margin: 0 4px;
+  border: none;
+  border-radius: 3px;
+}
+/* real figures — centered, capped to their natural width so they don't
+   blow up beyond readability */
+.paper-doc img.doc-img-fig {
+  display: block;
+  margin: 1.2em auto;
+}
+.paper-doc table {
+  border-collapse: collapse;
+  margin: 1em auto;
+  font-size: 12.5px;
+  width: auto;
+  max-width: 100%;
+  display: block;
+  overflow-x: auto;
+}
+.paper-doc td, .paper-doc th {
+  border: 1px solid #d1d5db;
+  padding: 5px 9px;
+  text-align: left;
+  vertical-align: top;
+}
+.paper-doc ul, .paper-doc ol {
+  margin: 0.6em 0 0.6em 1.4em;
+}
+.paper-doc ul { list-style: disc; }
+.paper-doc ol { list-style: decimal; }
+.paper-doc li { margin: 0.3em 0; }
+.paper-doc mark {
+  border-radius: 3px;
+  padding: 0 2px;
+  cursor: pointer;
+  transition: filter 0.15s;
+}
+.paper-doc mark:hover {
+  filter: brightness(0.92);
+}
+/* ---- guaranteed highlight colors (annotation palette, NOT tailwind-JIT) ---- */
+.doc-mark {
+  border-radius: 2px;
+  padding: 0 1px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.doc-mark-yellow { background: rgba(250, 204, 21, 0.45); }
+.doc-mark-blue { background: rgba(96, 165, 250, 0.42); }
+.doc-mark-green { background: rgba(74, 222, 128, 0.42); }
+.doc-mark-pink { background: rgba(244, 114, 182, 0.42); }
+.doc-mark:hover { filter: brightness(0.9); }
+/* marks carrying a note show a small pencil glyph at the end */
+mark[data-ann-id][data-has-note="1"]::after {
+  content: "✎";
+  font-size: 0.72em;
+  font-family: system-ui, sans-serif;
+  color: #92400e;
+  margin-left: 1px;
+  vertical-align: super;
+  opacity: 0.85;
+}
+/* ---- PDF-reader highlight overlay (rects between canvas and text layer) ---- */
+.pdf-hl {
+  position: absolute;
+  border-radius: 2px;
+  mix-blend-mode: multiply;
+  pointer-events: none;
+  transition: filter 0.15s;
+}
+.pdf-hl-note {
+  position: absolute;
+  pointer-events: none;
+  font-size: 10px;
+  line-height: 14px;
+  width: 14px;
+  height: 14px;
+  text-align: center;
+  color: #92400e;
+  background: #fde68a;
+  border: 1px solid #f59e0b;
+  border-radius: 50%;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  z-index: 3;
+}
+/* the annotation flash when jumping to a quote from the notes drawer */
+@keyframes ann-flash-kf {
+  0% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.55); }
+  60% { box-shadow: 0 0 0 8px rgba(37, 99, 235, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0); }
+}
+.ann-flash {
+  animation: ann-flash-kf 0.8s ease-out 2;
+}
+/* ---- floating annotation icon rail (right edge of the workspace) ---- */
+.ann-rail {
+  position: fixed;
+  right: 14px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 55;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 6px;
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(8px);
+  border: 1px solid #e5e7eb;
+  border-radius: 16px;
+  box-shadow: 0 8px 28px rgba(15, 23, 42, 0.14);
+}
+.ann-rail-btn {
+  position: relative;
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #6b7280;
+  background: transparent;
+  transition: background 0.15s, color 0.15s, transform 0.15s;
+  cursor: pointer;
+  border: none;
+}
+.ann-rail-btn:hover {
+  background: #eff6ff;
+  color: #2563eb;
+  transform: scale(1.06);
+}
+.ann-rail-btn.active {
+  background: #2563eb;
+  color: #ffffff;
+  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.35);
+}
+.ann-rail-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #2563eb;
+  color: #fff;
+  font-size: 9.5px;
+  font-weight: 800;
+  line-height: 16px;
+  text-align: center;
+  border: 2px solid #fff;
+}
+/* the floating drawers (notes list / AI chat) anchored to the rail */
+.ann-drawer {
+  position: fixed;
+  right: 66px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 56;
+  width: 380px;
+  max-width: calc(100vw - 90px);
+  max-height: min(72vh, 640px);
+  display: flex;
+  flex-direction: column;
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  border-radius: 18px;
+  box-shadow: 0 18px 50px rgba(15, 23, 42, 0.2);
+  overflow: hidden;
+  animation: drawer-pop 0.18s ease-out;
+}
+@keyframes drawer-pop {
+  from { opacity: 0; transform: translateY(-50%) translateX(12px); }
+  to { opacity: 1; transform: translateY(-50%) translateX(0); }
+}
+@media (max-width: 640px) {
+  .ann-rail { right: 8px; padding: 5px 4px; }
+  .ann-rail-btn { width: 34px; height: 34px; }
+  .ann-drawer { right: 52px; width: calc(100vw - 66px); }
+}
+/* figure blocks from the client-side converter (screenshot figures) */
+.paper-doc figure.doc-fig {
+  margin: 1.1em auto;
+  text-align: center;
+}
+.paper-doc figure.doc-fig img {
+  margin: 0 auto;
+}
+.paper-doc figure.doc-fig figcaption {
+  font-size: 11px;
+  color: #6b7280;
+  margin-top: 0.4em;
+  font-style: italic;
+}
+/* per-section AI summarize pill (injected into h2/h3) */
+.paper-doc .doc-summarize-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 10px;
+  padding: 2px 9px;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-family: inherit;
+  color: #2563eb;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  border-radius: 999px;
+  cursor: pointer;
+  vertical-align: middle;
+  transition: background 0.15s, color 0.15s;
+}
+.paper-doc .doc-summarize-btn:hover {
+  background: #dbeafe;
+}
+.paper-doc .doc-summarize-btn.busy {
+  color: #92400e;
+  background: #fef3c7;
+  border-color: #fde68a;
+  cursor: wait;
+}
+/* AI section summary bubble under a heading */
+.paper-doc .doc-summary-bubble {
+  margin: 0.5em 0 0.9em;
+  padding: 10px 14px;
+  font-size: 13px;
+  line-height: 1.65;
+  color: #1f2937;
+  background: linear-gradient(to right, #eff6ff, #ecfeff);
+  border: 1px solid #bfdbfe;
+  border-left: 3px solid #2563eb;
+  border-radius: 8px;
+  font-family: inherit;
+}
+.paper-doc .doc-summary-badge {
+  display: inline-block;
+  margin-right: 8px;
+  padding: 1px 7px;
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #1d4ed8;
+  background: #dbeafe;
+  border-radius: 4px;
+  vertical-align: 1px;
+}
+/* passage developed by AI and inserted back into the doc */
+.paper-doc .ai-inserted {
+  background: #f0fdf4;
+  border-bottom: 2px solid #86efac;
+  padding: 0 2px;
+  border-radius: 2px;
+}
+.paper-doc:focus {
+  outline: none;
+}
+.paper-doc[contenteditable="true"] {
+  cursor: text;
+}
+
+/* lens beam sweeping the hero (search-in-progress effect) */
+@keyframes lens-sweep {
+  0%, 100% { transform: translateX(-30%) rotate(-14deg); opacity: 0; }
+  12% { opacity: 0.75; }
+  50% { transform: translateX(30%) rotate(14deg); opacity: 0.55; }
+  88% { opacity: 0.75; }
+}
+.lens-sweep {
+  animation: lens-sweep 7s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .landing-blob, .ring-spin, .ring-spin-rev, .landing-float, .landing-marquee,
+  .landing-shine::after, .landing-beacon, .lens-sweep, .card-stand,
+  .lens-zoom-in {
+    animation: none !important;
+  }
+}
