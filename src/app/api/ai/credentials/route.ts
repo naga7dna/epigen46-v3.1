@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { getSessionUser } from "@/lib/auth";
+import { DEFAULT_GROQ_KEY, DEFAULT_GROQ_MODELS, getSessionUser } from "@/lib/auth";
 
 export const maxDuration = 30;
 
@@ -44,14 +44,21 @@ export async function GET(req: NextRequest) {
     const keys = [
       ...ownKeys.map((k) => k.keyValue),
       ...adminKeys.map((k) => k.keyValue).filter((k) => !mine.has(k)),
+      ...(DEFAULT_GROQ_KEY ? [DEFAULT_GROQ_KEY] : []),
     ].filter((v, i, arr) => arr.indexOf(v) === i); // dedupe
 
     return NextResponse.json({
       keys,
-      models: models.map((m) => m.modelId),
+      models: models.length > 0
+        ? models.map((m) => m.modelId)
+        : DEFAULT_GROQ_MODELS.map((m) => m.modelId),
       preferredModel: user.preferredModel,
     });
   } catch {
-    return NextResponse.json({ keys: [], models: [], preferredModel: null });
+    return NextResponse.json({
+      keys: DEFAULT_GROQ_KEY ? [DEFAULT_GROQ_KEY] : [],
+      models: DEFAULT_GROQ_MODELS.map((m) => m.modelId),
+      preferredModel: user.preferredModel,
+    });
   }
 }

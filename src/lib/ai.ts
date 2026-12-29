@@ -154,16 +154,16 @@ async function getGroqKeys(): Promise<string[]> {
       orderBy: [{ addedById: "asc" }, { createdAt: "asc" }],
       select: { id: true, keyValue: true },
     });
-    const keys = rows.length > 0
-      ? rows.map((r) => r.keyValue)
-      : DEFAULT_GROQ_KEY
-        ? [DEFAULT_GROQ_KEY]
-        : [];
-    cache.keys = rows.length > 0
-      ? rows
-      : DEFAULT_GROQ_KEY
+    const keys = [
+      ...rows.map((r) => r.keyValue),
+      ...(DEFAULT_GROQ_KEY ? [DEFAULT_GROQ_KEY] : []),
+    ].filter((key, index, all) => all.indexOf(key) === index);
+    cache.keys = [
+      ...rows,
+      ...(DEFAULT_GROQ_KEY && !rows.some((row) => row.keyValue === DEFAULT_GROQ_KEY)
         ? [{ id: "default", keyValue: DEFAULT_GROQ_KEY }]
-        : [];
+        : []),
+    ];
     cache.fetchedAt = Date.now();
     return keys;
   } catch {
